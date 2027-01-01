@@ -1,0 +1,12 @@
+The model format reader and the deformation math are ported to Blood from
+Katashiro's core, a fork of Ayagami:
+
+  Ayagami    https://github.com/AyagamiDev/ayagami (commit 0d1d7aa)
+  Katashiro  https://github.com/koshizuow/yorishiro, crates/katashiro
+
+Copyright (c) The Ayagami Project Contributors. MIT or Apache-2.0; see
+COPYRIGHT, LICENSE-MIT and LICENSE-APACHE in this folder.
+
+Changes: rewritten in another language, with its own file checks, expressions,
+motions, physics and actor. This is not the upstream project and is not
+endorsed by its authors.

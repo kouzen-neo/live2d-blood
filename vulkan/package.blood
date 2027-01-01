@@ -1,0 +1,11 @@
+/// `vulkan`: draws with the GPU through the system's Vulkan 1.0 loader, in Blood only.
+/// Covers drawing 2D meshes into images and reading them back; it opens no window.
+Package {
+    name: "vulkan"
+    src: "."
+    caps: []
+    ffi: Ffi {
+        symbols: ["vk*", "malloc", "free", "memcpy"]
+        common: Link { libs: ["vulkan"] }
+    }
+}

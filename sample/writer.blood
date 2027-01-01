@@ -1,0 +1,54 @@
+/// Puts columns together as a moc3 file, version 4.0.
+namespace sample
+
+/// A moc3 file has a table of this many section offsets.
+const SECTIONS: u64 = 160
+const HEAD: u64 = 64
+
+struct Writer { sections: Vec<Vec<u8>> }
+
+fn Writer.new() -> Writer {
+    let sections: Vec<Vec<u8>> = []
+    for _ in 0..SECTIONS { sections.push([]) }
+    Writer { sections: move sections }
+}
+
+priv fn push_u32(mut out: Vec<u8>, v: u32) { for k in 0..4u32 { out.push(((v >> (k * 8)) & 255).to_u8()) } }
+
+fn Writer.ints(mut w: Writer, at: u64, all: Vec<u32>) { for v in all { push_u32(mut w.sections[at], v) } }
+
+fn Writer.floats(mut w: Writer, at: u64, all: Vec<f32>) { for v in all { push_u32(mut w.sections[at], v.to_bits()) } }
+
+fn Writer.shorts(mut w: Writer, at: u64, all: Vec<u32>) {
+    for v in all {
+        w.sections[at].push((v & 255).to_u8())
+        w.sections[at].push((v >> 8).to_u8())
+    }
+}
+
+fn Writer.names(mut w: Writer, at: u64, all: Vec<str>) {
+    for name in all {
+        let b = std.bytes.of_str(name)
+        for i in 0..64u64 { w.sections[at].push(if i < b.len() { b[i] } else { 0u8 }) }
+    }
+}
+
+/// Two columns: where each row's share of another table starts, and how long it is.
+fn Writer.spans(mut w: Writer, at: u64, all: Vec<(u32, u32)>) {
+    for (start, count) in all {
+        push_u32(mut w.sections[at], start)
+        push_u32(mut w.sections[at + 1], count)
+    }
+}
+
+fn Writer.finish(w: Writer) -> Vec<u8> {
+    let out: Vec<u8> = [77, 79, 67, 51, 4]
+    while out.len() < HEAD { out.push(0) }
+    let at = HEAD + SECTIONS * 4
+    for s in w.sections {
+        push_u32(mut out, at.to_u32())
+        at += s.len()
+    }
+    for s in w.sections { for b in s { out.push(b) } }
+    out
+}

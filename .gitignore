@@ -1,0 +1,5 @@
+.blood/
+/preview-bin
+/models/
+*.moc3
+*.o

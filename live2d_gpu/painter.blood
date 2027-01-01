@@ -1,0 +1,267 @@
+namespace live2d_gpu
+
+/// How the model lies on the picture: a model point is at (x * scale + left, y down).
+@derive(Copy)
+pub struct View {
+    /// Pixels per model unit.
+    scale: f32
+    /// Where the model's origin is, in pixels from the top left.
+    x: f32
+    y: f32
+}
+
+/// The size of the picture and everything that depends on it.
+struct Canvas {
+    w: u32
+    h: u32
+    color: vulkan.Image
+    smooth: vulkan.Image
+    target: vulkan.Target
+    masks: Vec<Mask>
+    pixels: vulkan.Buffer
+}
+
+struct Mask { image: vulkan.Image, target: vulkan.Target, bound: vulkan.Bound }
+
+/// A texture's levels, premultiplied, largest first.
+pub struct Pixels { w: u32, h: u32, levels: Vec<Vec<u8>> }
+
+/// From straight-alpha RGBA bytes. Levels wider or taller than `largest` are dropped.
+pub fn Pixels.new(w: u32, h: u32, rgba: [u8], largest: u32) -> Pixels {
+    let base: Vec<u8> = Vec.with_capacity<u8>(rgba.len())
+    for i in 0..rgba.len() / 4 {
+        let a = rgba[i * 4 + 3].to_u32()
+        for c in 0..3u64 { base.push(((rgba[i * 4 + c].to_u32() * a + 127) / 255).to_u8()) }
+        base.push(a.to_u8())
+    }
+    let levels: Vec<Vec<u8>> = [move base]
+    let (lw, lh) = (w, h)
+    while lw > 1 || lh > 1 {
+        let next = halve(levels[levels.len() - 1], lw.to_u64(), lh.to_u64())
+        levels.push(move next)
+        lw = std.num.max(lw / 2, 1)
+        lh = std.num.max(lh / 2, 1)
+    }
+    let out = Pixels { w, h, levels: [] }
+    let skip: u64 = 0
+    while (out.w > largest || out.h > largest) && skip + 1 < levels.len() {
+        skip += 1
+        out.w = std.num.max(out.w / 2, 1)
+        out.h = std.num.max(out.h / 2, 1)
+    }
+    for i in skip..levels.len() { out.levels.push(std.mem.take(mut levels[i])) }
+    out
+}
+
+priv fn halve(px: Vec<u8>, w: u64, h: u64) -> Vec<u8> {
+    let (nw, nh) = (std.num.max(w / 2, 1), std.num.max(h / 2, 1))
+    let out: Vec<u8> = Vec.with_capacity<u8>(nw * nh * 4)
+    for y in 0..nh {
+        let (y0, y1) = (y * 2 * w, std.num.min(y * 2 + 1, h - 1) * w)
+        for x in 0..nw {
+            let (x0, x1) = (x * 2, std.num.min(x * 2 + 1, w - 1))
+            for c in 0..4u64 {
+                let sum = px[(y0 + x0) * 4 + c].to_u32() + px[(y0 + x1) * 4 + c].to_u32() + px[(y1 + x0) * 4 + c].to_u32() + px[(y1 + x1) * 4 + c].to_u32()
+                out.push(((sum + 2) / 4).to_u8())
+            }
+        }
+    }
+    out
+}
+
+/// Draws one model. The picture is made on the GPU and copied back.
+pub struct Painter {
+    gpu: vulkan.Gpu
+    priv sampler: vulkan.Sampler
+    priv sets: vulkan.Textures
+    priv images: Vec<vulkan.Image>
+    priv textures: Vec<vulkan.Bound>
+    priv main_pass: vulkan.Pass
+    priv mask_pass: vulkan.Pass
+    priv over: vulkan.Pipeline
+    priv add: vulkan.Pipeline
+    priv multiply: vulkan.Pipeline
+    priv cover: vulkan.Pipeline
+    priv xy: vulkan.Buffer
+    priv uv: vulkan.Buffer
+    priv indices: vulkan.Buffer
+    /// For each mesh, 1 + the number of its clip list, or 0.
+    priv mask_of: Vec<u32>
+    priv clips: Vec<Vec<u32>>
+    priv canvas: Option<Canvas>
+}
+
+const SMOOTH: u32 = 4
+/// Texture sets are never returned one by one, so a new size gets a new pool of this many.
+const MOST_TEXTURES: u32 = 64
+
+pub fn Painter.new(rig: live2d.Rig, textures: Vec<Pixels>) -> Painter needs { vulkan.Driver } fails { vulkan.Error } {
+    let g = vulkan.Gpu.open()?
+    let sampler = g.sampler()?
+    let sets = g.textures(MOST_TEXTURES)?
+    let images: Vec<vulkan.Image> = []
+    let bound: Vec<vulkan.Bound> = []
+    for t in textures {
+        let i = g.image(t.w, t.h, t.levels.len().to_u32(), .Rgba8, .Texture, 1)?
+        g.upload(i, t.levels)?
+        bound.push(g.bind(sets, i, sampler)?)
+        images.push(move i)
+    }
+    let main_pass = g.pass(.Rgba8, SMOOTH, .Copy)?
+    let mask_pass = g.pass(.R8, 1, .Sample)?
+    let vertex = vertex_shader()
+    let mesh = mesh_shader()
+    let count = PUSHED * 4
+    let over = g.pipeline(main_pass, vertex, mesh, .Over, sets, 2, count)?
+    let add = g.pipeline(main_pass, vertex, mesh, .Add, sets, 2, count)?
+    let multiply = g.pipeline(main_pass, vertex, mesh, .Multiply, sets, 2, count)?
+    let cover = g.pipeline(mask_pass, vertex, mask_shader(), .Cover, sets, 2, count)?
+
+    let n = rig.vertices.len() * 4
+    let xy = g.buffer(n, vulkan.VERTICES, false)?
+    let uv = g.buffer(n, vulkan.VERTICES, false)?
+    let indices = g.buffer(rig.moc.indices.len() * 4, vulkan.INDICES, false)?
+    indices.write_u32(0, rig.moc.indices)
+    let mask_of: Vec<u32> = []
+    let clips: Vec<Vec<u32>> = []
+    for i in 0..rig.moc.mesh_id.len() {
+        let from = rig.moc.mesh_uv[i].to_u64()
+        uv.write_f32(rig.vertex_start[i].to_u64() * 8, rig.moc.uvs[from..from + rig.moc.mesh_vertices[i].to_u64() * 2])
+        let c = rig.moc.mesh_clips.start[i].to_u64()
+        let list = rig.moc.clip_mesh[c..c + rig.moc.mesh_clips.count[i].to_u64()].to_vec()
+        if list.len() == 0 {
+            mask_of.push(0)
+            continue
+        }
+        let at: u64 = 0
+        while at < clips.len() && clips[at] != list { at += 1 }
+        if at == clips.len() { clips.push(move list) }
+        mask_of.push(at.to_u32() + 1)
+    }
+    Painter {
+        gpu: move g, sampler: move sampler, sets: move sets, images: move images, textures: move bound
+        main_pass: move main_pass, mask_pass: move mask_pass
+        over: move over, add: move add, multiply: move multiply, cover: move cover
+        xy: move xy, uv: move uv, indices: move indices
+        mask_of: move mask_of, clips: move clips, canvas: .None
+    }
+}
+
+priv fn Painter.drop_canvas(mut p: Painter) needs { vulkan.Driver } {
+    let old: Option<Canvas> = .None
+    std.mem.swap(mut old, mut p.canvas)
+    match move old {
+        .None => {}
+        .Some(c) => {
+            let Canvas { color, smooth, target, masks, pixels, .. } = move c
+            p.gpu.free_target(move target)
+            p.gpu.free_image(move color)
+            p.gpu.free_image(move smooth)
+            p.gpu.free_buffer(move pixels)
+            for m in move masks {
+                let Mask { image, target, .. } = move m
+                p.gpu.free_target(move target)
+                p.gpu.free_image(move image)
+            }
+        }
+    }
+}
+
+/// Makes the images for a picture of `w` by `h`; does nothing when it already has that size.
+priv fn Painter.fit(mut p: Painter, w: u32, h: u32) needs { vulkan.Driver } fails { vulkan.Error } {
+    if p.canvas is .Some(c) { if c.w == w && c.h == h { return } }
+    p.drop_canvas()
+    // sets come from a pool that only grows, so a new size starts a new one
+    let fresh = p.gpu.textures(MOST_TEXTURES)?
+    std.mem.swap(mut fresh, mut p.sets)
+    p.gpu.free_textures(move fresh)
+    for i in 0..p.images.len() { p.textures[i] = p.gpu.bind(p.sets, p.images[i], p.sampler)? }
+    let color = p.gpu.image(w, h, 1, .Rgba8, .Canvas, 1)?
+    let smooth = p.gpu.image(w, h, 1, .Rgba8, .Samples, SMOOTH)?
+    let target = p.gpu.smooth_target(p.main_pass, color, smooth)?
+    let masks: Vec<Mask> = []
+    // one even without clips: the shader always reads a mask
+    for _ in 0..std.num.max(p.clips.len(), 1) {
+        let image = p.gpu.image(w, h, 1, .R8, .Canvas, 1)?
+        let t = p.gpu.target(p.mask_pass, image)?
+        let bound = p.gpu.bind(p.sets, image, p.sampler)?
+        masks.push(Mask { image: move image, target: move t, bound })
+    }
+    let pixels = p.gpu.buffer(w.to_u64() * h.to_u64() * 4, vulkan.COPY_TO, true)?
+    p.canvas = .Some(Canvas { w, h, color: move color, smooth: move smooth, target: move target, masks: move masks, pixels: move pixels })
+}
+
+/// Draws the rig as it is now on `back` (premultiplied RGBA) into `out`, `w * h * 4` bytes, rows from the top.
+pub fn Painter.paint(mut p: Painter, rig: live2d.Rig, w: u32, h: u32, at: View, back: [f32; 4], mut out: [u8]) needs { vulkan.Driver } fails { vulkan.Error } {
+    assert out.len() == w.to_u64() * h.to_u64() * 4
+    p.fit(w, h)?
+    p.xy.write_f32(0, rig.vertices)
+    let (fw, fh) = (w.to_f32(), h.to_f32())
+    let base: [f32; 16] = [
+        at.scale * 2.0 / fw, -at.scale * 2.0 / fh, at.x * 2.0 / fw - 1.0, at.y * 2.0 / fh - 1.0
+        1.0, 1.0, 1.0, 1.0
+        0.0, 0.0, 0.0, 1.0
+        1.0 / fw, 1.0 / fh, 0.0, 0.0
+    ]
+    if p.canvas is .Some(c) {
+        p.gpu.record()?
+        for i in 0..c.masks.len() {
+            p.gpu.begin(p.mask_pass, c.masks[i].target, [0.0, 0.0, 0.0, 0.0])
+            p.gpu.meshes(p.xy, p.uv, p.indices)
+            if i < p.clips.len() {
+                for m in p.clips[i] {
+                    if m != live2d.NONE { p.gpu.draw(p.cover, [p.textures[rig.moc.mesh_texture[m.to_u64()].to_u64()]], base, first(rig, m), count(rig, m), rig.vertex_start[m.to_u64()]) }
+                }
+            }
+            p.gpu.end()
+        }
+        p.gpu.begin(p.main_pass, c.target, back)
+        p.gpu.meshes(p.xy, p.uv, p.indices)
+        for m in rig.order {
+            let i = m.to_u64()
+            let l = rig.looks[i]
+            if !l.visible || l.opacity <= 0.0 { continue }
+            let flags = rig.moc.mesh_flags[i]
+            let push = base
+            push[4] = l.mr
+            push[5] = l.mg
+            push[6] = l.mb
+            push[7] = l.opacity
+            push[8] = l.sr
+            push[9] = l.sg
+            push[10] = l.sb
+            let mask = p.mask_of[i]
+            if mask != 0 {
+                push[11] = if flags & 8 != 0 { 1.0 } else { 0.0 }
+                push[14] = if flags & 8 != 0 { -1.0 } else { 1.0 }
+            }
+            let sets = [p.textures[rig.moc.mesh_texture[i].to_u64()], c.masks[if mask != 0 { mask.to_u64() - 1 } else { 0 }].bound]
+            match flags & 3 {
+                1 => p.gpu.draw(p.add, sets, push, first(rig, m), count(rig, m), rig.vertex_start[i])
+                2 => p.gpu.draw(p.multiply, sets, push, first(rig, m), count(rig, m), rig.vertex_start[i])
+                _ => p.gpu.draw(p.over, sets, push, first(rig, m), count(rig, m), rig.vertex_start[i])
+            }
+        }
+        p.gpu.end()
+        p.gpu.copy_out(c.color, c.pixels)
+        p.gpu.run()?
+        c.pixels.read(mut out)
+    }
+}
+
+priv fn first(rig: live2d.Rig, m: u32) -> u32 { rig.moc.mesh_indices.start[m.to_u64()] }
+
+priv fn count(rig: live2d.Rig, m: u32) -> u32 { rig.moc.mesh_indices.count[m.to_u64()] }
+
+pub fn Painter.close(move p: Painter) needs { vulkan.Driver } {
+    p.drop_canvas()
+    let Painter { gpu, sampler, sets, images, main_pass, mask_pass, over, add, multiply, cover, xy, uv, indices, .. } = move p
+    for i in move images { gpu.free_image(move i) }
+    for b in [move xy, move uv, move indices] { gpu.free_buffer(move b) }
+    for l in [move over, move add, move multiply, move cover] { gpu.free_pipeline(move l) }
+    gpu.free_pass(move main_pass)
+    gpu.free_pass(move mask_pass)
+    gpu.free_textures(move sets)
+    gpu.free_sampler(move sampler)
+    gpu.close()
+}

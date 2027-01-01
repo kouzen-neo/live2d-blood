@@ -1,0 +1,7 @@
+/// `spirv`: writes GPU shaders as SPIR-V 1.0 modules, without a shader compiler. No FFI and no host access.
+Package {
+    name: "spirv"
+    src: "."
+    caps: []
+    test_caps: [.Fs]
+}

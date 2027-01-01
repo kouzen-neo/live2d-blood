@@ -1,0 +1,83 @@
+/// The shaders. Push constants, as vectors:
+/// 0: x and y scale, x and y offset; 1: multiply color and opacity; 2: screen color and mask base;
+/// 3: 1 / target size, mask share. The mask counts as base + share * coverage.
+namespace live2d_gpu
+
+const PUSHED: u32 = 4
+
+fn vertex_shader() -> Vec<u32> {
+    let m = spirv.Module.new(.Vertex)
+    let xy = m.port(.Input { location: 0 }, m.vec2)
+    let uv = m.port(.Input { location: 1 }, m.vec2)
+    let place = m.port(.Position, m.vec4)
+    let uv_out = m.port(.Output { location: 0 }, m.vec2)
+    let push = m.push_constants(PUSHED)
+    m.begin()
+    let view = m.pushed(push, 0)
+    let scale = m.pick(m.vec2, view, [0, 1])
+    let offset = m.pick(m.vec2, view, [2, 3])
+    let p = m.load(m.vec2, xy)
+    let scaled = m.mul(m.vec2, p, scale)
+    let moved = m.add(m.vec2, scaled, offset)
+    let (zero, one) = (m.const_f32(0.0), m.const_f32(1.0))
+    let out = m.join(m.vec4, [moved, zero, one])
+    m.store(place, out)
+    let t = m.load(m.vec2, uv)
+    m.store(uv_out, t)
+    m.finish()
+}
+
+/// The texture is premultiplied, and so is the result.
+fn mesh_shader() -> Vec<u32> {
+    let m = spirv.Module.new(.Fragment)
+    let uv = m.port(.Input { location: 0 }, m.vec2)
+    let at = m.port(.FragCoord, m.vec4)
+    let out = m.port(.Output { location: 0 }, m.vec4)
+    let texture = m.texture(0, 0)
+    let mask = m.texture(1, 0)
+    let push = m.push_constants(PUSHED)
+    m.begin()
+    let where = m.load(m.vec2, uv)
+    let t = m.sample(texture, where)
+    let color = m.pick(m.vec3, t, [0, 1, 2])
+    let alpha = m.part(t, 3)
+    let tint = m.pushed(push, 1)
+    let light = m.pushed(push, 2)
+    let size = m.pushed(push, 3)
+    let multiply = m.pick(m.vec3, tint, [0, 1, 2])
+    let screen = m.pick(m.vec3, light, [0, 1, 2])
+    let dark = m.mul(m.vec3, color, multiply)
+    let glow = m.scale(m.vec3, screen, alpha)
+    let sum = m.add(m.vec3, dark, glow)
+    let both = m.mul(m.vec3, dark, screen)
+    let rgb = m.sub(m.vec3, sum, both)
+    let place = m.load(m.vec4, at)
+    let pixel = m.pick(m.vec2, place, [0, 1])
+    let inverse = m.pick(m.vec2, size, [0, 1])
+    let mask_at = m.mul(m.vec2, pixel, inverse)
+    let covered = m.sample(mask, mask_at)
+    let coverage = m.part(covered, 0)
+    let share = m.part(size, 2)
+    let part = m.mul(m.float, coverage, share)
+    let base = m.part(light, 3)
+    let shown = m.add(m.float, part, base)
+    let opacity = m.part(tint, 3)
+    let k = m.mul(m.float, opacity, shown)
+    let pre = m.join(m.vec4, [rgb, alpha])
+    let final = m.scale(m.vec4, pre, k)
+    m.store(out, final)
+    m.finish()
+}
+
+fn mask_shader() -> Vec<u32> {
+    let m = spirv.Module.new(.Fragment)
+    let uv = m.port(.Input { location: 0 }, m.vec2)
+    let out = m.port(.Output { location: 0 }, m.vec4)
+    let texture = m.texture(0, 0)
+    m.begin()
+    let where = m.load(m.vec2, uv)
+    let t = m.sample(texture, where)
+    let all = m.pick(m.vec4, t, [3, 3, 3, 3])
+    m.store(out, all)
+    m.finish()
+}

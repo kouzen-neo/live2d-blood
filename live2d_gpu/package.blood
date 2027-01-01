@@ -1,0 +1,12 @@
+/// `live2d_gpu`: draws a `live2d` model with Vulkan into an image the caller reads back.
+Package {
+    name: "live2d_gpu"
+    src: "."
+    caps: []
+    test_caps: [.Env, .Fs]
+    deps: [
+        Dep { name: "live2d" }
+        Dep { name: "spirv" }
+        Dep { name: "vulkan", allow_ffi: true }
+    ]
+}

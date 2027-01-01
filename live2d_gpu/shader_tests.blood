@@ -1,0 +1,26 @@
+namespace live2d_gpu
+
+/// Set SHADERS_OUT to a folder to look at the modules with spirv-val or spirv-dis.
+test "shaders are well-formed modules" {
+    let all: Vec<(str, Vec<u32>)> = [("vertex", vertex_shader()), ("mesh", mesh_shader()), ("mask", mask_shader())]
+    for (_, words) in all {
+        assert words[0] == 0x0723_0203
+        let at: u64 = 5
+        while at < words.len() {
+            let n = (words[at] >> 16).to_u64()
+            assert n > 0
+            at += n
+        }
+        assert at == words.len()
+    }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.sys.Env.var_non_empty("SHADERS_OUT") ?? ""
+        if dir != "" {
+            for (name, words) in all {
+                let bytes: Vec<u8> = []
+                for w in words { for k in 0..4u32 { bytes.push(((w >> (k * 8)) & 255).to_u8()) } }
+                std.sys.Fs.write_atomic("$dir/$name.spv", bytes)?
+            }
+        }
+    }
+}

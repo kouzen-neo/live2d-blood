@@ -1,0 +1,8 @@
+namespace live2d
+
+test "files that aren't models are refused" {
+    assert (try Moc.parse([])) is .Err(_)
+    assert (try Moc.parse(std.bytes.of_str("MOC3"))) is .Err(_)
+    assert (try Moc.parse(Vec.filled(4096, 0u8))) is .Err(_)
+    assert (try Moc.parse(Vec.filled(4096, 255u8))) is .Err(_)
+}

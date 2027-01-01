@@ -1,0 +1,64 @@
+namespace live2d_load
+
+/// What went wrong, naming the file.
+pub struct Problem { text: str }
+
+pub struct Loaded { actor: live2d.Actor, textures: Vec<image.Image> }
+
+priv const LARGEST_TEXTURE: u64 = 268_435_456
+
+priv fn folder(path: str) -> str {
+    let b = std.bytes.of_str(path)
+    let end = b.len()
+    while end > 0 && b[end - 1] != 47 { end -= 1 }
+    path[0..end].clone()
+}
+
+priv fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.read(path) catch { e => fail Problem { text: "$path: $e" } }
+}
+
+priv fn wrong(path: str, e: live2d.FileError) -> Problem { Problem { text: "$path: ${e.text()}" } }
+
+pub fn open(path: str) -> Loaded needs { std.sys.Fs } fails { Problem } {
+    let dir = folder(path)
+    let listing = read(path)?
+    let files = live2d.Files.parse(listing) catch { e => fail wrong(path, e) }
+    let moc_path = "$dir${files.moc}"
+    let moc_bytes = read(moc_path)?
+    let moc = live2d.Moc.parse(moc_bytes) catch { e => fail Problem { text: "$moc_path: ${live2d.explain(e)}" } }
+    for t in moc.mesh_texture {
+        if t.to_u64() >= files.textures.len() { fail Problem { text: "$moc_path: uses texture $t, which the model does not list" } }
+    }
+    let rig = live2d.Rig.new(move moc)
+    let textures: Vec<image.Image> = []
+    for t in files.textures {
+        let at = "$dir$t"
+        let bytes = read(at)?
+        textures.push(image.decode(bytes, image.Caps { max_pixels: LARGEST_TEXTURE }) catch { e => fail Problem { text: "$at: $e" } })
+    }
+    let expressions: Vec<live2d.Expression> = []
+    for e in files.expressions {
+        let at = "$dir${e.file}"
+        let bytes = read(at)?
+        expressions.push(live2d.Expression.parse(e.name, bytes, rig) catch { err => fail wrong(at, err) })
+    }
+    let motions: Vec<live2d.NamedMotion> = []
+    let idle: Option<u64> = .None
+    for m in files.motions {
+        let at = "$dir${m.file}"
+        let bytes = read(at)?
+        let one = live2d.Motion.parse(bytes, rig) catch { err => fail wrong(at, err) }
+        one.fade_in = m.fade_in ?? one.fade_in
+        one.fade_out = m.fade_out ?? one.fade_out
+        if m.group == "Idle" && idle.is_none() { idle = .Some(motions.len()) }
+        motions.push(live2d.NamedMotion { name: m.name.clone(), motion: move one })
+    }
+    let physics = live2d.Physics.none()
+    if files.physics is .Some(p) {
+        let at = "$dir$p"
+        let bytes = read(at)?
+        physics = live2d.Physics.parse(bytes, rig) catch { err => fail wrong(at, err) }
+    }
+    Loaded { actor: live2d.Actor.new(move rig, move expressions, move motions, idle, move physics, files.blink, files.lips), textures: move textures }
+}

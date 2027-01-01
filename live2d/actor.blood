@@ -1,0 +1,185 @@
+/// A model that lives: idles, blinks, looks, talks, plays motions and changes its face.
+namespace live2d
+
+/// Seconds a blink takes to close and to open.
+const CLOSE: f32 = 0.08
+const OPEN: f32 = 0.14
+/// How fast the look follows its target, per second.
+const FOLLOW: f32 = 6.0
+/// How fast a pose comes and goes, per second.
+const SETTLE: f32 = 4.0
+/// How fast the mouth follows the voice, per second.
+const LIPS: f32 = 22.0
+
+@derive(Copy)
+struct Playing { motion: u64, time: f32 = 0.0 }
+
+pub struct NamedMotion { name: str, motion: Motion }
+
+pub struct Actor {
+    rig: Rig
+    expressions: Vec<Expression>
+    motions: Vec<NamedMotion>
+    /// The motion that repeats when nothing else plays.
+    idle: Option<u64>
+    /// Where to look, -1 to 1 on both axes, y up.
+    look_x: f32 = 0.0
+    look_y: f32 = 0.0
+    /// How far the voice opens the mouth, 0 to 1.
+    voice: f32 = 0.0
+
+    /// What a mood adds to each parameter, and how much of it is there already.
+    priv wanted: Vec<f32>
+    priv posed: Vec<f32>
+    priv physics: Physics
+    priv blink: Vec<u64>
+    priv lips: Vec<u64>
+    priv head: [Option<u64>; 5]
+    priv face: Face
+    priv resting: Playing
+    priv playing: Option<Playing>
+    priv gaze_x: f32
+    priv gaze_y: f32
+    priv mouth: f32
+    /// Seconds until the next blink; negative while one runs.
+    priv blink_in: f32
+    priv seed: u32
+    priv started: bool
+}
+
+priv fn params(rig: Rig, ids: Vec<str>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for id in ids { if rig.param(id) is .Some(p) { out.push(p) } }
+    out
+}
+
+pub fn Actor.new(move rig: Rig, move expressions: Vec<Expression>, move motions: Vec<NamedMotion>, idle: Option<u64>, move physics: Physics, blink: Vec<str>, lips: Vec<str>) -> Actor {
+    Actor {
+        blink: params(rig, blink)
+        lips: params(rig, lips)
+        head: [rig.param("ParamAngleX"), rig.param("ParamAngleY"), rig.param("ParamEyeBallX"), rig.param("ParamEyeBallY"), rig.param("ParamBodyAngleX")]
+        expressions: move expressions
+        motions: move motions
+        idle
+        physics: move physics
+        wanted: Vec.filled(rig.values.len(), 0.0f32)
+        posed: Vec.filled(rig.values.len(), 0.0f32)
+        face: Face {}
+        resting: Playing { motion: idle ?? 0 }
+        playing: .None
+        gaze_x: 0.0
+        gaze_y: 0.0
+        mouth: 0.0
+        blink_in: 2.0
+        seed: 0x2545_f491
+        started: false
+        rig: move rig
+    }
+}
+
+pub fn Actor.expression(a: Actor, name: str) -> Option<u64> {
+    for i in 0..a.expressions.len() { if a.expressions[i].name == name { return .Some(i) } }
+    .None
+}
+
+pub fn Actor.motion(a: Actor, name: str) -> Option<u64> {
+    for i in 0..a.motions.len() { if a.motions[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Puts on an expression, or takes it off.
+pub fn Actor.wear(mut a: Actor, expression: Option<u64>) { a.face.wear(expression) }
+
+/// Holds a pose over the idle motion: names of parameters and shares of their range. Faces go over it.
+pub fn Actor.pose(mut a: Actor, shares: Vec<(str, f32)>) {
+    for i in 0..a.wanted.len() { a.wanted[i] = 0.0 }
+    for (name, share) in shares {
+        let p = a.rig.param(name) ?? continue
+        a.wanted[p] += share * (if share > 0.0 { a.rig.moc.param_max[p] } else if a.rig.moc.param_min[p] < 0.0 { -a.rig.moc.param_min[p] } else { a.rig.moc.param_max[p] })
+    }
+}
+
+/// Plays a motion once, then idles again.
+pub fn Actor.play(mut a: Actor, motion: u64) { a.playing = .Some(Playing { motion }) }
+
+pub fn Actor.is_playing(a: Actor) -> bool { a.playing.is_some() }
+
+priv fn Actor.random(mut a: Actor) -> f32 {
+    a.seed ^= a.seed << 13
+    a.seed ^= a.seed >> 17
+    a.seed ^= a.seed << 5
+    (a.seed >> 8).to_f32() / 16777216.0
+}
+
+/// How open the eyes are.
+priv fn Actor.eyes(mut a: Actor, dt: f32) -> f32 {
+    a.blink_in -= dt
+    if a.blink_in >= 0.0 { return 1.0 }
+    let t = -a.blink_in
+    if t < CLOSE { return 1.0 - ease(t / CLOSE) }
+    if t < CLOSE + OPEN { return ease((t - CLOSE) / OPEN) }
+    // sometimes twice in a row
+    a.blink_in = if a.random() < 0.15 { 0.12 } else { 2.0 + a.random() * 4.0 }
+    1.0
+}
+
+priv fn near(from: f32, to: f32, rate: f32, dt: f32) -> f32 { from + (to - from) * (1.0 - std.f32.exp(-rate * dt)) }
+
+priv fn Actor.shift(mut a: Actor, param: Option<u64>, share: f32) {
+    if param is .Some(p) {
+        let room = if share > 0.0 { a.rig.moc.param_max[p] } else { -a.rig.moc.param_min[p] }
+        a.rig.values[p] += share * room
+    }
+}
+
+/// Moves everything `dt` seconds on. The result is in `rig`.
+pub fn Actor.update(mut a: Actor, dt: f32) {
+    for i in 0..a.rig.values.len() { a.rig.values[i] = a.rig.moc.param_default[i] }
+    if a.idle.is_some() {
+        let m = a.resting
+        let length = a.motions[m.motion].motion.duration
+        m.time += dt
+        while m.time >= length { m.time -= length }
+        a.resting = m
+        a.motions[m.motion].motion.apply(m.time, 1.0, mut a.rig.values)
+    }
+    if a.playing is .Some(now) {
+        let p = now
+        p.time += dt
+        let m = a.motions[p.motion].motion
+        if p.time >= m.duration {
+            a.playing = .None
+        } else {
+            let come = std.f32.min(p.time / std.f32.max(m.fade_in, 0.001), 1.0)
+            let go = std.f32.min((m.duration - p.time) / std.f32.max(m.fade_out, 0.001), 1.0)
+            m.apply(p.time, ease(come) * ease(go), mut a.rig.values)
+            a.playing = .Some(p)
+        }
+    }
+    a.gaze_x = near(a.gaze_x, std.f32.clamp(a.look_x, -1.0, 1.0), FOLLOW, dt)
+    a.gaze_y = near(a.gaze_y, std.f32.clamp(a.look_y, -1.0, 1.0), FOLLOW, dt)
+    let (x, y) = (a.gaze_x, a.gaze_y)
+    let head = a.head
+    a.shift(head[0], x * 0.6)
+    a.shift(head[1], y * 0.6)
+    a.shift(head[2], x * 0.8)
+    a.shift(head[3], y * 0.8)
+    a.shift(head[4], x * 0.25)
+    for i in 0..a.posed.len() {
+        a.posed[i] = near(a.posed[i], a.wanted[i], SETTLE, dt)
+        a.rig.values[i] = std.f32.clamp(a.rig.values[i] + a.posed[i], a.rig.moc.param_min[i], a.rig.moc.param_max[i])
+    }
+    a.face.apply(a.expressions, dt, mut a.rig.values)
+    let open = a.eyes(dt)
+    for i in 0..a.blink.len() { a.rig.values[a.blink[i]] *= open }
+    a.mouth = near(a.mouth, std.f32.clamp(a.voice, 0.0, 1.0), LIPS, dt)
+    for i in 0..a.lips.len() {
+        let p = a.lips[i]
+        a.rig.values[p] = std.f32.max(a.rig.values[p], a.mouth * a.rig.moc.param_max[p])
+    }
+    // chains can drive each other, so coming to rest takes a few rounds
+    if !a.started { for _ in 0..4u32 { a.physics.update(dt, true, a.rig.moc, mut a.rig.values) } }
+    a.physics.update(dt, false, a.rig.moc, mut a.rig.values)
+    a.started = true
+    a.rig.update()
+}

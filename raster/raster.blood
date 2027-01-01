@@ -1,0 +1,200 @@
+/// Pixels are premultiplied RGBA in f32. Vertices are in pixels with y down.
+namespace raster
+
+pub enum Blend { Normal, Add, Multiply }
+
+pub struct Surface { w: u64, h: u64, px: Vec<f32> }
+
+pub fn Surface.new(w: u64, h: u64) -> Surface { Surface { w, h, px: Vec.filled(w * h * 4, 0.0f32) } }
+
+pub fn Surface.fill(mut s: Surface, r: f32, g: f32, b: f32, a: f32) {
+    for i in 0..s.w * s.h {
+        s.px[i * 4] = r * a
+        s.px[i * 4 + 1] = g * a
+        s.px[i * 4 + 2] = b * a
+        s.px[i * 4 + 3] = a
+    }
+}
+
+priv fn byte(x: f32) -> u8 { (std.f32.clamp(x, 0.0, 1.0) * 255.0 + 0.5).to_u8() }
+
+/// Averages `scale` by `scale` blocks and returns straight-alpha RGBA bytes.
+pub fn Surface.to_rgba(s: Surface, scale: u64) -> Vec<u8> {
+    let (w, h) = (s.w / scale, s.h / scale)
+    let out: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    let k = 1.0 / (scale * scale).to_f32()
+    for y in 0..h {
+        for x in 0..w {
+            let sum: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+            for j in 0..scale {
+                for i in 0..scale {
+                    let at = ((y * scale + j) * s.w + x * scale + i) * 4
+                    for c in 0..4u64 { sum[c] += s.px[at + c] * k }
+                }
+            }
+            let a = sum[3]
+            let inv = if a > 0.0 { 1.0 / a } else { 0.0f32 }
+            out.push(byte(sum[0] * inv))
+            out.push(byte(sum[1] * inv))
+            out.push(byte(sum[2] * inv))
+            out.push(byte(a))
+        }
+    }
+    out
+}
+
+/// A texture and its halved copies, premultiplied.
+pub struct Texture { levels: Vec<Level> }
+
+pub struct Level { w: u64, h: u64, px: Vec<u8> }
+
+/// From straight-alpha RGBA bytes.
+pub fn Texture.new(w: u64, h: u64, rgba: [u8]) -> Texture {
+    let base: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    for i in 0..w * h {
+        let a = rgba[i * 4 + 3].to_u32()
+        for c in 0..3u64 { base.push(((rgba[i * 4 + c].to_u32() * a + 127) / 255).to_u8()) }
+        base.push(a.to_u8())
+    }
+    let levels: Vec<Level> = [Level { w, h, px: move base }]
+    while levels[levels.len() - 1].w > 1 && levels[levels.len() - 1].h > 1 {
+        let next = halve(levels[levels.len() - 1])
+        levels.push(move next)
+    }
+    Texture { levels: move levels }
+}
+
+priv fn halve(l: Level) -> Level {
+    let (w, h) = (l.w / 2, l.h / 2)
+    let px: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    for y in 0..h {
+        for x in 0..w {
+            let at = (y * 2 * l.w + x * 2) * 4
+            let below = at + l.w * 4
+            for c in 0..4u64 {
+                let sum = l.px[at + c].to_u32() + l.px[at + 4 + c].to_u32() + l.px[below + c].to_u32() + l.px[below + 4 + c].to_u32()
+                px.push(((sum + 2) / 4).to_u8())
+            }
+        }
+    }
+    Level { w, h, px: move px }
+}
+
+priv fn Level.sample(l: Level, u: f32, v: f32) -> [f32; 4] {
+    let x = std.f32.clamp(u * l.w.to_f32() - 0.5, 0.0, (l.w - 1).to_f32())
+    let y = std.f32.clamp(v * l.h.to_f32() - 0.5, 0.0, (l.h - 1).to_f32())
+    let (x0, y0) = (x.to_u64(), y.to_u64())
+    let (x1, y1) = (std.num.min(x0 + 1, l.w - 1), std.num.min(y0 + 1, l.h - 1))
+    let (fx, fy) = (x - x0.to_f32(), y - y0.to_f32())
+    let (a, b) = ((y0 * l.w + x0) * 4, (y0 * l.w + x1) * 4)
+    let (c, d) = ((y1 * l.w + x0) * 4, (y1 * l.w + x1) * 4)
+    let out: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0..4u64 {
+        let top = l.px[a + i].to_f32() * (1.0 - fx) + l.px[b + i].to_f32() * fx
+        let low = l.px[c + i].to_f32() * (1.0 - fx) + l.px[d + i].to_f32() * fx
+        out[i] = (top * (1.0 - fy) + low * fy) / 255.0
+    }
+    out
+}
+
+pub struct Paint {
+    blend: Blend = .Normal
+    opacity: f32 = 1.0
+    multiply: [f32; 3] = [1.0, 1.0, 1.0]
+    screen: [f32; 3] = [0.0, 0.0, 0.0]
+    invert_mask: bool = false
+}
+
+priv fn edge(ax: f32, ay: f32, bx: f32, by: f32, x: f32, y: f32) -> f32 { (bx - ax) * (y - ay) - (by - ay) * (x - ax) }
+
+/// A pixel on an edge two triangles share belongs to one of them.
+priv fn inside(w: f32, dx: f32, dy: f32) -> bool { w > 0.0 || (w == 0.0 && (dy < 0.0 || (dy == 0.0 && dx > 0.0))) }
+
+/// Draws `indices` (three per triangle). `mask` holds one coverage value per pixel, or is empty.
+pub fn Surface.draw(mut s: Surface, tex: Texture, xy: [f32], uv: [f32], indices: [u32], paint: Paint, mask: [f32]) {
+    let k = paint.opacity
+    let (mr, mg, mb) = (paint.multiply[0], paint.multiply[1], paint.multiply[2])
+    let (sr, sg, sb) = (paint.screen[0], paint.screen[1], paint.screen[2])
+    each_pixel(s.w, s.h, tex, xy, uv, indices) { at, t =>
+        let m = if mask.len() == 0 { 1.0f32 } else if paint.invert_mask { 1.0 - mask[at] } else { mask[at] }
+        let a = t[3] * k * m
+        // t is premultiplied: tint, then screen, then the share this pixel covers
+        let r = tint(t[0], t[3], mr, sr) * k * m
+        let g = tint(t[1], t[3], mg, sg) * k * m
+        let b = tint(t[2], t[3], mb, sb) * k * m
+        let i = at * 4
+        match paint.blend {
+            .Normal => {
+                s.px[i] = r + s.px[i] * (1.0 - a)
+                s.px[i + 1] = g + s.px[i + 1] * (1.0 - a)
+                s.px[i + 2] = b + s.px[i + 2] * (1.0 - a)
+                s.px[i + 3] = a + s.px[i + 3] * (1.0 - a)
+            }
+            .Add => {
+                s.px[i] = std.f32.min(r + s.px[i], 1.0)
+                s.px[i + 1] = std.f32.min(g + s.px[i + 1], 1.0)
+                s.px[i + 2] = std.f32.min(b + s.px[i + 2], 1.0)
+            }
+            .Multiply => {
+                s.px[i] = s.px[i] * (r + 1.0 - a)
+                s.px[i + 1] = s.px[i + 1] * (g + 1.0 - a)
+                s.px[i + 2] = s.px[i + 2] * (b + 1.0 - a)
+            }
+        }
+    }
+}
+
+priv fn tint(c: f32, a: f32, multiply: f32, screen: f32) -> f32 {
+    let m = c * multiply
+    m + screen * a - m * screen
+}
+
+/// Adds a mesh's texture alpha to a mask of `w` by `h` values.
+pub fn cover(mut mask: [f32], w: u64, h: u64, tex: Texture, xy: [f32], uv: [f32], indices: [u32]) {
+    each_pixel(w, h, tex, xy, uv, indices) { at, t => mask[at] = t[3] + mask[at] * (1.0 - t[3]) }
+}
+
+@inline
+priv fn each_pixel(w: u64, h: u64, tex: Texture, xy: [f32], uv: [f32], indices: [u32], body: (u64, [f32; 4]) -> ()) {
+    for t in 0..indices.len() / 3 {
+        let i0 = indices[t * 3].to_u64() * 2
+        let i1 = indices[t * 3 + 1].to_u64() * 2
+        let i2 = indices[t * 3 + 2].to_u64() * 2
+        let area = edge(xy[i0], xy[i0 + 1], xy[i1], xy[i1 + 1], xy[i2], xy[i2 + 1])
+        if area == 0.0 || !std.f32.is_finite(area) { continue }
+        if area < 0.0 {
+            let swap = i1
+            i1 = i2
+            i2 = swap
+            area = -area
+        }
+        let (ax, ay, bx, by, cx, cy) = (xy[i0], xy[i0 + 1], xy[i1], xy[i1 + 1], xy[i2], xy[i2 + 1])
+        let left = std.f32.max(std.f32.floor(std.f32.min(ax, std.f32.min(bx, cx))), 0.0)
+        let top = std.f32.max(std.f32.floor(std.f32.min(ay, std.f32.min(by, cy))), 0.0)
+        let right = std.f32.min(std.f32.ceil(std.f32.max(ax, std.f32.max(bx, cx))), w.to_f32())
+        let bottom = std.f32.min(std.f32.ceil(std.f32.max(ay, std.f32.max(by, cy))), h.to_f32())
+        if left >= right || top >= bottom { continue }
+        let base = tex.levels[0]
+        let texels = std.f32.abs(edge(uv[i0], uv[i0 + 1], uv[i1], uv[i1 + 1], uv[i2], uv[i2 + 1])) * base.w.to_f32() * base.h.to_f32()
+        // each level holds a quarter of the texels
+        let ratio = texels / area
+        let level: u64 = 0
+        while ratio > 2.0 && level + 1 < tex.levels.len() {
+            ratio /= 4.0
+            level += 1
+        }
+        for y in top.to_u64()..bottom.to_u64() {
+            for x in left.to_u64()..right.to_u64() {
+                let (px, py) = (x.to_f32() + 0.5, y.to_f32() + 0.5)
+                let w0 = edge(bx, by, cx, cy, px, py)
+                let w1 = edge(cx, cy, ax, ay, px, py)
+                let w2 = edge(ax, ay, bx, by, px, py)
+                if !inside(w0, cx - bx, cy - by) || !inside(w1, ax - cx, ay - cy) || !inside(w2, bx - ax, by - ay) { continue }
+                let (k0, k1, k2) = (w0 / area, w1 / area, w2 / area)
+                let u = uv[i0] * k0 + uv[i1] * k1 + uv[i2] * k2
+                let v = uv[i0 + 1] * k0 + uv[i1 + 1] * k1 + uv[i2 + 1] * k2
+                body(y * w + x, tex.levels[level].sample(u, v))
+            }
+        }
+    }
+}

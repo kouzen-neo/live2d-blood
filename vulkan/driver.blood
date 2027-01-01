@@ -1,0 +1,123 @@
+/// The C functions. Handles and addresses cross as u64; structs are laid out by `Words`.
+namespace vulkan
+
+pub extern service Driver {
+    priv fn malloc(size: u64) -> u64 = "malloc"
+    priv fn free(at: u64) = "free"
+    priv fn put_bytes(to: u64, @ptr from: [u8], size: u64) -> u64 = "memcpy"
+    priv fn put_words(to: u64, @ptr from: [u32], size: u64) -> u64 = "memcpy"
+    priv fn put_floats(to: u64, @ptr from: [f32], size: u64) -> u64 = "memcpy"
+    priv fn get_bytes(@ptr mut to: [u8], from: u64, size: u64) -> u64 = "memcpy"
+
+    priv fn create_instance(info: u64, alloc: u64, mut out: u64) -> i32 = "vkCreateInstance"
+    priv fn destroy_instance(instance: u64, alloc: u64) = "vkDestroyInstance"
+    priv fn list_devices(instance: u64, mut count: u32, @ptr mut out: [u64]) -> i32 = "vkEnumeratePhysicalDevices"
+    priv fn device_properties(device: u64, @ptr mut out: [u8]) = "vkGetPhysicalDeviceProperties"
+    priv fn queue_families(device: u64, mut count: u32, @ptr mut out: [u8]) = "vkGetPhysicalDeviceQueueFamilyProperties"
+    priv fn memory_properties(device: u64, @ptr mut out: [u8]) = "vkGetPhysicalDeviceMemoryProperties"
+    priv fn create_device(physical: u64, info: u64, alloc: u64, mut out: u64) -> i32 = "vkCreateDevice"
+    priv fn destroy_device(device: u64, alloc: u64) = "vkDestroyDevice"
+    priv fn wait_idle(device: u64) -> i32 = "vkDeviceWaitIdle"
+    priv fn get_queue(device: u64, family: u32, index: u32, mut out: u64) = "vkGetDeviceQueue"
+    priv fn create_pool(device: u64, info: u64, alloc: u64, mut out: u64) -> i32 = "vkCreateCommandPool"
+    priv fn destroy_pool(device: u64, pool: u64, alloc: u64) = "vkDestroyCommandPool"
+    priv fn allocate_commands(device: u64, info: u64, mut out: u64) -> i32 = "vkAllocateCommandBuffers"
+    priv fn create_fence(device: u64, info: u64, alloc: u64, mut out: u64) -> i32 = "vkCreateFence"
+    priv fn destroy_fence(device: u64, fence: u64, alloc: u64) = "vkDestroyFence"
+    priv fn wait_fence(device: u64, count: u32, mut fence: u64, all: u32, timeout: u64) -> i32 = "vkWaitForFences"
+    priv fn reset_fence(device: u64, count: u32, mut fence: u64) -> i32 = "vkResetFences"
+
+    priv fn create_buffer(device: u64, info: u64, alloc: u64, mut out: u64) -> i32 = "vkCreateBuffer"
+    priv fn destroy_buffer(device: u64, buffer: u64, alloc: u64) = "vkDestroyBuffer"
+    priv fn buffer_needs(device: u64, buffer: u64, @ptr mut out: [u64]) = "vkGetBufferMemoryRequirements"
+    priv fn create_image(device: u64, info: u64, alloc: u64, mut out: u64) -> i32 = "vkCreateImage"
+    priv fn destroy_image(device: u64, image: u64, alloc: u64) = "vkDestroyImage"
+    priv fn image_needs(device: u64, image: u64, @ptr mut out: [u64]) = "vkGetImageMemoryRequirements"
+    priv fn allocate(device: u64, info: u64, alloc: u64, mut out: u64) -> i32 = "vkAllocateMemory"
+    priv fn free_memory(device: u64, memory: u64, alloc: u64) = "vkFreeMemory"
+    priv fn bind_buffer(device: u64, buffer: u64, memory: u64, offset: u64) -> i32 = "vkBindBufferMemory"
+    priv fn bind_image(device: u64, image: u64, memory: u64, offset: u64) -> i32 = "vkBindImageMemory"
+    priv fn map(device: u64, memory: u64, offset: u64, size: u64, flags: u32, mut out: u64) -> i32 = "vkMapMemory"
+    priv fn create_view(device: u64, info: u64, alloc: u64, mut out: u64) -> i32 = "vkCreateImageView"
+    priv fn destroy_view(device: u64, view_: u64, alloc: u64) = "vkDestroyImageView"
+    priv fn create_sampler(device: u64, info: u64, alloc: u64, mut out: u64) -> i32 = "vkCreateSampler"
+    priv fn destroy_sampler(device: u64, sampler: u64, alloc: u64) = "vkDestroySampler"
+
+    priv fn create_shader(device: u64, info: u64, alloc: u64, mut out: u64) -> i32 = "vkCreateShaderModule"
+    priv fn destroy_shader(device: u64, shader: u64, alloc: u64) = "vkDestroyShaderModule"
+    priv fn create_set_layout(device: u64, info: u64, alloc: u64, mut out: u64) -> i32 = "vkCreateDescriptorSetLayout"
+    priv fn destroy_set_layout(device: u64, layout: u64, alloc: u64) = "vkDestroyDescriptorSetLayout"
+    priv fn create_sets(device: u64, info: u64, alloc: u64, mut out: u64) -> i32 = "vkCreateDescriptorPool"
+    priv fn destroy_sets(device: u64, pool: u64, alloc: u64) = "vkDestroyDescriptorPool"
+    priv fn allocate_set(device: u64, info: u64, mut out: u64) -> i32 = "vkAllocateDescriptorSets"
+    priv fn update_sets(device: u64, writes: u32, info: u64, copies: u32, copy_info: u64) = "vkUpdateDescriptorSets"
+    priv fn create_layout(device: u64, info: u64, alloc: u64, mut out: u64) -> i32 = "vkCreatePipelineLayout"
+    priv fn destroy_layout(device: u64, layout: u64, alloc: u64) = "vkDestroyPipelineLayout"
+    priv fn create_pass(device: u64, info: u64, alloc: u64, mut out: u64) -> i32 = "vkCreateRenderPass"
+    priv fn destroy_pass(device: u64, pass: u64, alloc: u64) = "vkDestroyRenderPass"
+    priv fn create_framebuffer(device: u64, info: u64, alloc: u64, mut out: u64) -> i32 = "vkCreateFramebuffer"
+    priv fn destroy_framebuffer(device: u64, framebuffer: u64, alloc: u64) = "vkDestroyFramebuffer"
+    priv fn create_pipeline(device: u64, cache: u64, count: u32, info: u64, alloc: u64, mut out: u64) -> i32 = "vkCreateGraphicsPipelines"
+    priv fn destroy_pipeline(device: u64, pipeline: u64, alloc: u64) = "vkDestroyPipeline"
+
+    priv fn begin(cmd: u64, info: u64) -> i32 = "vkBeginCommandBuffer"
+    priv fn end(cmd: u64) -> i32 = "vkEndCommandBuffer"
+    priv fn submit(queue: u64, count: u32, info: u64, fence: u64) -> i32 = "vkQueueSubmit"
+    priv fn begin_pass(cmd: u64, info: u64, contents: u32) = "vkCmdBeginRenderPass"
+    priv fn end_pass(cmd: u64) = "vkCmdEndRenderPass"
+    priv fn bind_pipeline(cmd: u64, point: u32, pipeline: u64) = "vkCmdBindPipeline"
+    priv fn bind_set(cmd: u64, point: u32, layout: u64, first: u32, count: u32, @ptr sets: [u64], dynamic: u32, offsets: u64) = "vkCmdBindDescriptorSets"
+    priv fn bind_vertices(cmd: u64, first: u32, count: u32, @ptr buffers: [u64], @ptr offsets: [u64]) = "vkCmdBindVertexBuffers"
+    priv fn bind_indices(cmd: u64, buffer: u64, offset: u64, kind: u32) = "vkCmdBindIndexBuffer"
+    priv fn push(cmd: u64, layout: u64, stages: u32, offset: u32, size: u32, @ptr values: [f32]) = "vkCmdPushConstants"
+    priv fn draw_indexed(cmd: u64, count: u32, instances: u32, first: u32, base: i32, first_instance: u32) = "vkCmdDrawIndexed"
+    priv fn set_viewport(cmd: u64, first: u32, count: u32, @ptr values: [f32]) = "vkCmdSetViewport"
+    priv fn set_scissor(cmd: u64, first: u32, count: u32, @ptr values: [u32]) = "vkCmdSetScissor"
+    priv fn copy_to_image(cmd: u64, buffer: u64, image: u64, layout: u32, count: u32, info: u64) = "vkCmdCopyBufferToImage"
+    priv fn copy_to_buffer(cmd: u64, image: u64, layout: u32, buffer: u64, count: u32, info: u64) = "vkCmdCopyImageToBuffer"
+    priv fn barrier(cmd: u64, from: u32, to: u32, flags: u32, memories: u32, memory: u64, buffers: u32, buffer: u64, images: u32, image: u64) = "vkCmdPipelineBarrier"
+}
+
+/// A C struct being laid out: 8-byte fields land on 8-byte offsets.
+struct Words { w: Vec<u32> = [] }
+
+fn Words.u(mut s: Words, v: u32) { s.w.push(v) }
+
+fn Words.f(mut s: Words, v: f32) { s.w.push(std.f32.to_bits(v)) }
+
+fn Words.p(mut s: Words, v: u64) {
+    if s.w.len() % 2 != 0 { s.w.push(0) }
+    s.w.push((v & 0xffff_ffff).to_u32())
+    s.w.push((v >> 32).to_u32())
+}
+
+/// The start every struct shares: type and next.
+fn Words.bare(kind: u32) -> Words {
+    let s = Words {}
+    s.u(kind)
+    s.p(0)
+    s
+}
+
+/// The same with the flags most have after it.
+fn Words.head(kind: u32) -> Words {
+    let s = Words.bare(kind)
+    s.u(0)
+    s
+}
+
+fn words(all: [u32]) -> Words { Words { w: all.to_vec() } }
+
+/// Memory for structs a call reads. Everything put in lives until `clear`.
+struct Desk { base: u64, size: u64, used: u64 = 0 }
+
+fn Desk.put(mut d: Desk, s: Words) -> u64 needs { Driver } {
+    let n = s.w.len() * 4
+    assert d.used + n <= d.size
+    let at = d.base + d.used
+    let _ = Driver.put_words(at, s.w, n)
+    d.used += (n + 15) / 16 * 16
+    at
+}
+
+fn Desk.clear(mut d: Desk) { d.used = 0 }

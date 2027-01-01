@@ -1,0 +1,15 @@
+/// `preview`: draws one frame of a model to a PNG, without a window or GPU.
+Package {
+    name: "preview"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "live2d" }
+        Dep { name: "raster" }
+        Dep { name: "live2d_gpu", allow_ffi: true }
+        Dep { name: "vulkan", allow_ffi: true }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "live2d_load", caps: [.Fs] }
+        Dep { name: "sample" }
+    ]
+}

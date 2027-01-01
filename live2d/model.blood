@@ -1,0 +1,84 @@
+/// model3.json: which files make up a model. Paths are relative to it.
+namespace live2d
+
+pub struct ExpressionFile { name: str, file: str }
+
+pub struct MotionFile { group: str, name: str, file: str, fade_in: Option<f32>, fade_out: Option<f32> }
+
+pub struct Files {
+    moc: str
+    textures: Vec<str>
+    physics: Option<str>
+    expressions: Vec<ExpressionFile>
+    motions: Vec<MotionFile>
+    /// Parameters that close the eyes and open the mouth.
+    blink: Vec<str>
+    lips: Vec<str>
+}
+
+/// "motions/Hello.motion3.json" is "Hello".
+priv fn stem(path: str) -> str {
+    let from: u64 = 0
+    let b = std.bytes.of_str(path)
+    for i in 0..b.len() { if b[i] == 47 || b[i] == 92 { from = i + 1 } }
+    let end = from
+    while end < b.len() && b[end] != 46 { end += 1 }
+    path[from..end].clone()
+}
+
+priv fn safe(path: str) -> str fails { FileError } {
+    // a model must not read files outside its folder
+    if path.starts_with("/") || path.contains("..") || path.contains(":") { fail .Missing { what: "a path inside the model's folder" } }
+    path.clone()
+}
+
+pub fn Files.parse(json: [u8]) -> Files fails { FileError } {
+    let doc = std.json.Cursor.new(json)
+    let refs = doc.field("FileReferences") catch { _ => fail .Missing { what: "FileReferences" } }
+    let out = Files { moc: safe(string(refs, "Moc")?)?, textures: [], physics: .None, expressions: [], motions: [], blink: [], lips: [] }
+    let textures = list(refs, "Textures")?
+    while next(mut textures)? is .Some(t) { out.textures.push(safe(t.as_str() catch { _ => fail .BadJson })?) }
+    let physics = refs.opt_str("Physics") catch { _ => fail .BadJson }
+    if physics is .Some(p) { out.physics = .Some(safe(p)?) }
+    let has_faces = refs.opt_field("Expressions") catch { _ => fail .BadJson }
+    if has_faces is .Some(_) {
+        let faces = list(refs, "Expressions")?
+        while next(mut faces)? is .Some(e) {
+            out.expressions.push(ExpressionFile { name: string(e, "Name")?, file: safe(string(e, "File")?)? })
+        }
+    }
+    let groups = refs.opt_field("Motions") catch { _ => fail .BadJson }
+    if groups is .Some(g) {
+        let each = g
+        loop {
+            let field = each.next_field() catch { _ => fail .BadJson }
+            if !(field is .Some(_)) { break }
+            if field is .Some(f) {
+                let items = f.value
+                while next(mut items)? is .Some(m) {
+                    let file = safe(string(m, "File")?)?
+                    let (has_in, has_out) = (m.opt_field("FadeInTime") catch { _ => fail .BadJson }, m.opt_field("FadeOutTime") catch { _ => fail .BadJson })
+                    out.motions.push(MotionFile {
+                        group: f.key_str() catch { _ => fail .BadJson }, name: stem(file)
+                        fade_in: if has_in.is_some() { .Some(number(m, "FadeInTime")?) } else { .None }
+                        fade_out: if has_out.is_some() { .Some(number(m, "FadeOutTime")?) } else { .None }
+                        file: move file
+                    })
+                }
+            }
+        }
+    }
+    let has_groups = doc.opt_field("Groups") catch { _ => fail .BadJson }
+    if has_groups is .Some(_) {
+        let all = list(doc, "Groups")?
+        while next(mut all)? is .Some(g) {
+            let name = string(g, "Name")?
+            let ids = list(g, "Ids")?
+            while next(mut ids)? is .Some(id) {
+                let text = id.as_str() catch { _ => fail .BadJson }
+                if name == "EyeBlink" { out.blink.push(move text) } else if name == "LipSync" { out.lips.push(move text) }
+            }
+        }
+    }
+    out
+}

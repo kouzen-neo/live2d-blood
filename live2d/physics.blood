@@ -1,0 +1,189 @@
+/// physics3.json: pendulums that follow some parameters and drive others.
+namespace live2d
+
+/// The files' accelerations are per frame at 30 fps.
+const PULL: f32 = 900.0
+/// Longer steps swing wrongly.
+const LONGEST_STEP: f32 = 0.02
+/// After a pause the pendulums do not catch up with more than this.
+const LONGEST_FRAME: f32 = 1.0
+/// How much of a turn becomes speed.
+const TURN_BOOST: f32 = 0.2
+
+struct Input { param: u64, weight: f32, turns: bool }
+
+struct Output { param: u64, link: u64, scale: f32, weight: f32 }
+
+@derive(Copy)
+struct Link {
+    mobility: f32
+    delay: f32
+    acceleration: f32
+    radius: f32
+    pivot: Point = Point { x: 0.0, y: 0.0 }
+    bob: Point = Point { x: 0.0, y: 0.0 }
+    rest: f32 = 0.0
+    angle: f32 = 0.0
+    speed: f32 = 0.0
+}
+
+@derive(Copy)
+struct Range { low: f32, middle: f32, high: f32 }
+
+struct Chain { inputs: Vec<Input>, outputs: Vec<Output>, links: Vec<Link>, position: Range, turn: Range }
+
+pub struct Physics { priv chains: Vec<Chain>, priv fps: f32, priv down: f32 }
+
+/// For models without physics.
+pub fn Physics.none() -> Physics { Physics { chains: [], fps: 60.0, down: 0.0 } }
+
+priv fn object(c: std.json.Cursor, key: str) -> std.json.Cursor fails { FileError } {
+    c.field(key) catch { _ => fail .Missing { what: key.clone() } }
+}
+
+priv fn range(c: std.json.Cursor) -> Range fails { FileError } {
+    Range { low: number(c, "Minimum")?, middle: number(c, "Default")?, high: number(c, "Maximum")? }
+}
+
+pub fn Physics.parse(json: [u8], rig: Rig) -> Physics fails { FileError } {
+    let doc = std.json.Cursor.new(json)
+    let meta = object(doc, "Meta")?
+    let gravity = object(object(meta, "EffectiveForces")?, "Gravity")?
+    let chains: Vec<Chain> = []
+    let all = list(doc, "PhysicsSettings")?
+    while next(mut all)? is .Some(c) {
+        let links: Vec<Link> = []
+        let y: f32 = 0.0
+        let vertices = list(c, "Vertices")?
+        // the first is the fixed point the chain hangs from
+        let _ = next(mut vertices)?
+        while next(mut vertices)? is .Some(v) {
+            let l = Link {
+                mobility: number(v, "Mobility")?, delay: number(v, "Delay")?
+                acceleration: number(v, "Acceleration")?, radius: number(v, "Radius")?
+            }
+            // the delay is also how many steps a frame takes
+            if l.radius <= 0.0 || l.delay <= 0.0 || l.delay > 100.0 { fail .Missing { what: "Radius" } }
+            l.pivot = Point { x: 0.0, y }
+            y += l.radius
+            l.bob = Point { x: 0.0, y }
+            links.push(l)
+        }
+        let inputs: Vec<Input> = []
+        let ins = list(c, "Input")?
+        while next(mut ins)? is .Some(i) {
+            let param = match rig.param(string(object(i, "Source")?, "Id")?) { .Some(p) => p, .None => continue }
+            let flip = i.bool_or("Reflect", false) catch { _ => fail .BadJson }
+            let weight = number(i, "Weight")? / 100.0
+            inputs.push(Input { param, weight: if flip { -weight } else { weight }, turns: string(i, "Type")? == "Angle" })
+        }
+        let outputs: Vec<Output> = []
+        let outs = list(c, "Output")?
+        while next(mut outs)? is .Some(o) {
+            let param = match rig.param(string(object(o, "Destination")?, "Id")?) { .Some(p) => p, .None => continue }
+            let vertex = number(o, "VertexIndex")?
+            if vertex < 1.0 || vertex > links.len().to_f32() { continue }
+            let flip = o.bool_or("Reflect", false) catch { _ => fail .BadJson }
+            let scale = number(o, "Scale")?
+            outputs.push(Output { param, link: vertex.to_u64() - 1, scale: if flip { -scale } else { scale }, weight: number(o, "Weight")? / 100.0 })
+        }
+        let norm = object(c, "Normalization")?
+        chains.push(Chain {
+            inputs: move inputs, outputs: move outputs, links: move links
+            position: range(object(norm, "Position")?)?, turn: range(object(norm, "Angle")?)?
+        })
+    }
+    Physics {
+        chains: move chains
+        fps: number_or(meta, "Fps", 60.0)?
+        down: -std.f32.atan2(number(gravity, "X")?, -number(gravity, "Y")?)
+    }
+}
+
+priv fn Range.spread(r: Range, v: f32) -> f32 {
+    let x = std.f32.clamp(v, -1.0, 1.0)
+    if x > 0.0 { r.middle + x * (r.high - r.middle) } else { r.middle - x * (r.low - r.middle) }
+}
+
+priv fn wrap(a: f32) -> f32 { a - std.f32.floor(a / std.f32.TAU + 0.5) * std.f32.TAU }
+
+/// The change of (angle, speed) per second.
+priv fn Link.slope(l: Link, angle: f32, speed: f32, fps: f32) -> (f32, f32) {
+    let (s, _) = std.f32.sin_cos(angle - l.rest)
+    (speed, -PULL * l.acceleration / l.radius * s - speed * fps / l.delay * (1.0 - l.mobility))
+}
+
+priv fn Link.hang(mut l: Link) {
+    let (s, c) = std.f32.sin_cos(l.angle)
+    l.bob = Point { x: l.pivot.x + s * l.radius, y: l.pivot.y + c * l.radius }
+}
+
+priv fn Link.step(mut l: Link, dt: f32, pivot: Point, rest: f32, fps: f32) {
+    let (s, c) = std.f32.sin_cos(l.angle)
+    // the weight stays behind when the point it hangs from moves
+    l.angle = std.f32.atan2(s * l.radius + l.pivot.x - pivot.x, c * l.radius + l.pivot.y - pivot.y)
+    l.pivot = pivot
+    l.speed += (rest - l.rest) * TURN_BOOST * fps / l.delay
+    l.rest = rest
+    let time = dt * l.delay
+    let parts = std.num.max(std.f32.ceil(l.delay).to_u32(), 1)
+    let h = time / parts.to_f32()
+    for _ in 0..parts {
+        let (a1, v1) = l.slope(l.angle, l.speed, fps)
+        let (a2, v2) = l.slope(l.angle + a1 * h / 2.0, l.speed + v1 * h / 2.0, fps)
+        let (a3, v3) = l.slope(l.angle + a2 * h / 2.0, l.speed + v2 * h / 2.0, fps)
+        let (a4, v4) = l.slope(l.angle + a3 * h, l.speed + v3 * h, fps)
+        l.angle = wrap(l.angle + (a1 + 2.0 * a2 + 2.0 * a3 + a4) * h / 6.0)
+        l.speed += (v1 + 2.0 * v2 + 2.0 * v3 + v4) * h / 6.0
+    }
+    if !std.f32.is_finite(l.angle) || !std.f32.is_finite(l.speed) {
+        l.angle = rest
+        l.speed = 0.0
+    }
+    l.hang()
+}
+
+/// Moves the pendulums `dt` seconds on and writes what they drive. `still` puts them at rest instead.
+pub fn Physics.update(mut p: Physics, dt: f32, still: bool, moc: Moc, mut values: [f32]) {
+    let left = std.f32.clamp(dt, 0.0, LONGEST_FRAME)
+    let steps = std.num.max(std.f32.ceil(left / LONGEST_STEP).to_u32(), 1)
+    let h = left / steps.to_f32()
+    for _ in 0..steps {
+        for i in 0..p.chains.len() { step_chain(mut p.chains[i], h, still, p.fps, p.down, moc, mut values) }
+    }
+}
+
+priv fn step_chain(mut c: Chain, h: f32, still: bool, fps: f32, down: f32, moc: Moc, mut values: [f32]) {
+    let (x, turn) = (0.0f32, 0.0f32)
+    for i in c.inputs {
+        let span = moc.param_max[i.param] - moc.param_min[i.param]
+        if span <= 0.0 { continue }
+        let v = (std.f32.clamp(values[i.param], moc.param_min[i.param], moc.param_max[i.param]) - moc.param_min[i.param]) / span
+        let share = (v * 2.0 - 1.0) * i.weight
+        if i.turns { turn += share } else { x += share }
+    }
+    let rest = c.turn.spread(turn) * std.f32.PI / 180.0
+    let (s, k) = std.f32.sin_cos(rest)
+    // a chain turned on its side ignores sideways motion; rigs count on it
+    let shift = c.position.spread(x) * std.f32.abs(k)
+    let pivot = Point { x: shift * k, y: shift * s }
+    for i in 0..c.links.len() {
+        let l = c.links[i]
+        if still {
+            l.pivot = pivot
+            l.rest = rest
+            l.angle = rest
+            l.speed = 0.0
+            l.hang()
+        } else {
+            l.step(h, pivot, rest, fps)
+        }
+        c.links[i] = l
+        pivot = l.bob
+    }
+    for o in c.outputs {
+        let above = if o.link == 0 { down } else { c.links[o.link - 1].angle }
+        let v = std.f32.clamp(wrap(c.links[o.link].angle - above) * o.scale, moc.param_min[o.param], moc.param_max[o.param])
+        values[o.param] += (v - values[o.param]) * o.weight
+    }
+}

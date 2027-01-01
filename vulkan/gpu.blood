@@ -1,0 +1,443 @@
+namespace vulkan
+
+pub enum Error {
+    /// No Vulkan driver, or none that can draw.
+    NoDevice
+    NoMemory
+    Failed { what: str, code: i32 }
+}
+
+pub fn Error.text(e: Error) -> str {
+    match e {
+        .NoDevice => "no Vulkan device that can draw"
+        .NoMemory => "the GPU has no suitable memory"
+        .Failed { what, code } => "Vulkan could not $what (error $code)"
+    }
+}
+
+fn ok(code: i32, what: str) fails { Error } { if code < 0 { fail .Failed { what: what.clone(), code } } }
+
+const DESK_BYTES: u64 = 65536
+const FOREVER: u64 = 0xffff_ffff_ffff_ffff
+const SECOND: u64 = 1_000_000_000
+
+/// A device ready to draw. Close everything made from it first, then the device.
+pub struct Gpu {
+    name: str
+    priv instance: u64
+    priv device: u64
+    priv queue: u64
+    priv pool: u64
+    priv cmd: u64
+    priv fence: u64
+    priv memory: Vec<u32>
+    priv desk: Desk
+}
+
+pub fn Gpu.open() -> Gpu needs { Driver } fails { Error } {
+    let base = Driver.malloc(DESK_BYTES)
+    if base == 0 { fail .NoMemory }
+    let desk = Desk { base, size: DESK_BYTES }
+    let app = Words.bare(0)
+    app.p(0)
+    app.u(0)
+    app.p(0)
+    app.u(0)
+    // Vulkan 1.0
+    app.u(0x0040_0000)
+    let app_at = desk.put(app)
+    let info = Words.head(1)
+    info.p(app_at)
+    info.u(0)
+    info.p(0)
+    info.u(0)
+    info.p(0)
+    let info_at = desk.put(info)
+    let instance: u64 = 0
+    ok(Driver.create_instance(info_at, 0, mut instance), "start") catch {
+        e => {
+            Driver.free(base)
+            fail e
+        }
+    }
+    finish_open(instance, mut desk) catch {
+        e => {
+            Driver.destroy_instance(instance, 0)
+            Driver.free(base)
+            fail e
+        }
+    }
+}
+
+priv fn finish_open(instance: u64, mut desk: Desk) -> Gpu needs { Driver } fails { Error } {
+    let found = Vec.filled(16, 0u64)
+    let count: u32 = 16
+    ok(Driver.list_devices(instance, mut count, mut found), "list devices")?
+    let best: (u32, u64, u32) = (0, 0, 0)
+    for i in 0..count.to_u64() {
+        let families = Vec.filled(24 * 16, 0u8)
+        let n: u32 = 16
+        Driver.queue_families(found[i], mut n, mut families)
+        for f in 0..n.to_u64() {
+            if std.bytes.load_u32_le(families, f * 24) & 1 == 0 { continue }
+            let p = Vec.filled(1024, 0u8)
+            Driver.device_properties(found[i], mut p)
+            // other, integrated, discrete, virtual, software
+            let rank: u32 = match std.bytes.load_u32_le(p, 16) { 2 => 5, 1 => 4, 3 => 3, 0 => 2, _ => 1 }
+            if rank > best.0 { best = (rank, found[i], f.to_u32()) }
+            break
+        }
+    }
+    let (rank, physical, family) = best
+    if rank == 0 { fail .NoDevice }
+    let p = Vec.filled(1024, 0u8)
+    Driver.device_properties(physical, mut p)
+    let end: u64 = 20
+    while end < 276 && p[end] != 0 { end += 1 }
+    let name = std.text.from_utf8_slice(p[20..end]) catch { _ => "GPU" }
+
+    let one = words([std.f32.to_bits(1.0)])
+    let one_at = desk.put(one)
+    let q = Words.head(2)
+    q.u(family)
+    q.u(1)
+    q.p(one_at)
+    let q_at = desk.put(q)
+    let info = Words.head(3)
+    info.u(1)
+    info.p(q_at)
+    info.u(0)
+    info.p(0)
+    info.u(0)
+    info.p(0)
+    info.p(0)
+    let info_at = desk.put(info)
+    let device: u64 = 0
+    ok(Driver.create_device(physical, info_at, 0, mut device), "open the device")?
+    let raw = Vec.filled(1024, 0u8)
+    Driver.memory_properties(physical, mut raw)
+    let memory: Vec<u32> = [std.bytes.load_u32_le(raw, 4 + i * 8) for i in 0..std.bytes.load_u32_le(raw, 0).to_u64()]
+    let g = Gpu {
+        name: move name, instance, device, queue: 0, pool: 0, cmd: 0, fence: 0, memory: move memory
+        desk: Desk { base: desk.base, size: desk.size }
+    }
+    Driver.get_queue(device, family, 0, mut g.queue)
+    g.start(family) catch {
+        e => {
+            g.stop()
+            fail e
+        }
+    }
+    g
+}
+
+priv fn Gpu.start(mut g: Gpu, family: u32) needs { Driver } fails { Error } {
+    // commands are recorded anew each time
+    let pool = Words.head(39)
+    pool.w[4] = 2
+    pool.u(family)
+    let at = g.desk.put(pool)
+    ok(Driver.create_pool(g.device, at, 0, mut g.pool), "make a command pool")?
+    let cmd = Words.bare(40)
+    cmd.p(g.pool)
+    cmd.u(0)
+    cmd.u(1)
+    let cmd_at = g.desk.put(cmd)
+    ok(Driver.allocate_commands(g.device, cmd_at, mut g.cmd), "make a command buffer")?
+    let fence_at = g.desk.put(Words.head(8))
+    ok(Driver.create_fence(g.device, fence_at, 0, mut g.fence), "make a fence")?
+}
+
+priv fn Gpu.stop(mut g: Gpu) needs { Driver } {
+    let _ = Driver.wait_idle(g.device)
+    if g.fence != 0 { Driver.destroy_fence(g.device, g.fence, 0) }
+    if g.pool != 0 { Driver.destroy_pool(g.device, g.pool, 0) }
+    Driver.destroy_device(g.device, 0)
+}
+
+pub fn Gpu.close(move g: Gpu) needs { Driver } {
+    g.stop()
+    Driver.destroy_instance(g.instance, 0)
+    Driver.free(g.desk.base)
+}
+
+/// The first memory type among `bits` that has every flag in `flags`.
+priv fn Gpu.memory_kind(g: Gpu, bits: u64, flags: u32) -> Option<u32> {
+    for i in 0..g.memory.len() {
+        if (bits >> i.to_u32()) & 1 == 1 && g.memory[i] & flags == flags { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+priv fn Gpu.memory_for(mut g: Gpu, needs_: Vec<u64>, wanted: u32, enough: u32) -> u64 needs { Driver } fails { Error } {
+    let bits = needs_[2] & 0xffff_ffff
+    let kind = g.memory_kind(bits, wanted) ?? g.memory_kind(bits, enough) ?? fail .NoMemory
+    let info = Words.bare(5)
+    info.p(needs_[0])
+    info.u(kind)
+    let at = g.desk.put(info)
+    let memory: u64 = 0
+    ok(Driver.allocate(g.device, at, 0, mut memory), "reserve memory")?
+    memory
+}
+
+pub const VERTICES: u32 = 0x80
+pub const INDICES: u32 = 0x40
+pub const COPY_FROM: u32 = 1
+pub const COPY_TO: u32 = 2
+
+/// Memory the program and the GPU both reach.
+pub struct Buffer { size: u64, priv handle: u64, priv memory: u64, priv at: u64 }
+
+/// `read_back` asks for memory the program can read quickly.
+pub fn Gpu.buffer(mut g: Gpu, size: u64, usage: u32, read_back: bool) -> Buffer needs { Driver } fails { Error } {
+    g.desk.clear()
+    let info = Words.head(12)
+    info.p(size)
+    info.u(usage)
+    info.u(0)
+    info.u(0)
+    info.p(0)
+    let at = g.desk.put(info)
+    let b = Buffer { size, handle: 0, memory: 0, at: 0 }
+    ok(Driver.create_buffer(g.device, at, 0, mut b.handle), "make a buffer")?
+    let room = Vec.filled(3, 0u64)
+    Driver.buffer_needs(g.device, b.handle, mut room)
+    // visible and coherent (2, 4), and cached (8) for reading
+    b.memory = g.memory_for(room, if read_back { 14 } else { 6 }, 6) catch {
+        e => {
+            Driver.destroy_buffer(g.device, b.handle, 0)
+            fail e
+        }
+    }
+    let bound = Driver.bind_buffer(g.device, b.handle, b.memory, 0)
+    let mapped = if bound < 0 { bound } else { Driver.map(g.device, b.memory, 0, FOREVER, 0, mut b.at) }
+    ok(mapped, "map memory") catch {
+        e => {
+            g.free_buffer(move b)
+            fail e
+        }
+    }
+    b
+}
+
+pub fn Gpu.free_buffer(g: Gpu, move b: Buffer) needs { Driver } {
+    Driver.destroy_buffer(g.device, b.handle, 0)
+    Driver.free_memory(g.device, b.memory, 0)
+}
+
+pub fn Buffer.write_bytes(b: Buffer, at: u64, from: [u8]) needs { Driver } {
+    assert at <= b.size && from.len() <= b.size - at
+    let _ = Driver.put_bytes(b.at + at, from, from.len())
+}
+
+pub fn Buffer.write_f32(b: Buffer, at: u64, from: [f32]) needs { Driver } {
+    assert at <= b.size && from.len() * 4 <= b.size - at
+    let _ = Driver.put_floats(b.at + at, from, from.len() * 4)
+}
+
+pub fn Buffer.write_u32(b: Buffer, at: u64, from: [u32]) needs { Driver } {
+    assert at <= b.size && from.len() * 4 <= b.size - at
+    let _ = Driver.put_words(b.at + at, from, from.len() * 4)
+}
+
+/// Fills `to` from the start of the buffer.
+pub fn Buffer.read(b: Buffer, mut to: [u8]) needs { Driver } {
+    assert to.len() <= b.size
+    let n = to.len()
+    let _ = Driver.get_bytes(mut to, b.at, n)
+}
+
+@derive(Copy)
+pub enum Format { Rgba8, R8 }
+
+fn Format.code(f: Format) -> u32 { match f { .Rgba8 => 37, .R8 => 9 } }
+
+/// What an image is for: sampled by shaders, or drawn on and then sampled or copied out.
+@derive(Copy)
+pub enum Use { Texture, Canvas, Samples }
+
+pub struct Image { w: u32, h: u32, levels: u32, format: Format, priv handle: u64, priv memory: u64, priv view_: u64 }
+
+/// `samples` above 1 is for `Use.Samples`.
+pub fn Gpu.image(mut g: Gpu, w: u32, h: u32, levels: u32, format: Format, use_: Use, samples: u32) -> Image needs { Driver } fails { Error } {
+    g.desk.clear()
+    let info = Words.head(14)
+    info.u(1)
+    info.u(format.code())
+    info.u(w)
+    info.u(h)
+    info.u(1)
+    info.u(levels)
+    info.u(1)
+    info.u(samples)
+    info.u(0)
+    // sampled, copied into, drawn on, copied out of
+    info.u(match use_ { .Texture => 4 | 2, .Canvas => 16 | 4 | 1, .Samples => 16 | 64 })
+    info.u(0)
+    info.u(0)
+    info.p(0)
+    info.u(0)
+    let at = g.desk.put(info)
+    let i = Image { w, h, levels, format, handle: 0, memory: 0, view_: 0 }
+    ok(Driver.create_image(g.device, at, 0, mut i.handle), "make an image")?
+    g.back_image(mut i, use_) catch {
+        e => {
+            g.free_image(move i)
+            fail e
+        }
+    }
+    i
+}
+
+priv fn Gpu.back_image(mut g: Gpu, mut i: Image, use_: Use) needs { Driver } fails { Error } {
+    let room = Vec.filled(3, 0u64)
+    Driver.image_needs(g.device, i.handle, mut room)
+    // samples never leave the GPU, so phones can keep them out of memory (16)
+    i.memory = g.memory_for(room, if use_ is .Samples { 17 } else { 1 }, 0)?
+    ok(Driver.bind_image(g.device, i.handle, i.memory, 0), "bind an image")?
+    let info = Words.head(15)
+    info.p(i.handle)
+    info.u(1)
+    info.u(i.format.code())
+    for _ in 0..4u32 { info.u(0) }
+    info.u(1)
+    info.u(0)
+    info.u(i.levels)
+    info.u(0)
+    info.u(1)
+    let at = g.desk.put(info)
+    ok(Driver.create_view(g.device, at, 0, mut i.view_), "make an image view")?
+}
+
+pub fn Gpu.free_image(g: Gpu, move i: Image) needs { Driver } {
+    if i.view_ != 0 { Driver.destroy_view(g.device, i.view_, 0) }
+    Driver.destroy_image(g.device, i.handle, 0)
+    if i.memory != 0 { Driver.free_memory(g.device, i.memory, 0) }
+}
+
+pub struct Sampler { priv handle: u64 }
+
+/// Smooth in both directions and between levels, clamped at the edges.
+pub fn Gpu.sampler(mut g: Gpu) -> Sampler needs { Driver } fails { Error } {
+    g.desk.clear()
+    let info = Words.head(31)
+    for v in [1u32, 1, 1, 2, 2, 2] { info.u(v) }
+    info.f(0.0)
+    info.u(0)
+    info.f(1.0)
+    info.u(0)
+    info.u(0)
+    info.f(0.0)
+    info.f(1000.0)
+    info.u(0)
+    info.u(0)
+    let at = g.desk.put(info)
+    let s = Sampler { handle: 0 }
+    ok(Driver.create_sampler(g.device, at, 0, mut s.handle), "make a sampler")?
+    s
+}
+
+pub fn Gpu.free_sampler(g: Gpu, move s: Sampler) needs { Driver } { Driver.destroy_sampler(g.device, s.handle, 0) }
+
+/// Starts recording. Everything until `run` happens on the GPU in order.
+pub fn Gpu.record(mut g: Gpu) needs { Driver } fails { Error } {
+    g.desk.clear()
+    let info = Words.head(42)
+    info.w[4] = 1
+    info.p(0)
+    let at = g.desk.put(info)
+    ok(Driver.begin(g.cmd, at), "record")?
+}
+
+/// Sends what was recorded and waits until it is done.
+pub fn Gpu.run(mut g: Gpu) needs { Driver } fails { Error } {
+    ok(Driver.end(g.cmd), "finish recording")?
+    g.desk.clear()
+    let list = Words {}
+    list.p(g.cmd)
+    let list_at = g.desk.put(list)
+    let info = Words.bare(4)
+    info.u(0)
+    info.p(0)
+    info.p(0)
+    info.u(1)
+    info.p(list_at)
+    info.u(0)
+    info.p(0)
+    let at = g.desk.put(info)
+    ok(Driver.reset_fence(g.device, 1, mut g.fence), "reset a fence")?
+    ok(Driver.submit(g.queue, 1, at, g.fence), "submit")?
+    let code = Driver.wait_fence(g.device, 1, mut g.fence, 1, 5 * SECOND)
+    if code != 0 { fail .Failed { what: "finish drawing", code } }
+}
+
+priv fn Gpu.move_image(mut g: Gpu, i: Image, from: u32, to: u32, after: (u32, u32), before: (u32, u32)) needs { Driver } {
+    let b = Words.bare(45)
+    b.u(after.1)
+    b.u(before.1)
+    b.u(from)
+    b.u(to)
+    b.u(0xffff_ffff)
+    b.u(0xffff_ffff)
+    b.p(i.handle)
+    b.u(1)
+    b.u(0)
+    b.u(i.levels)
+    b.u(0)
+    b.u(1)
+    let at = g.desk.put(b)
+    Driver.barrier(g.cmd, after.0, before.0, 0, 0, 0, 0, 0, 1, at)
+}
+
+/// Fills a texture, largest level first. Each level is half the one before, rounded down.
+pub fn Gpu.upload(mut g: Gpu, i: Image, levels: Vec<Vec<u8>>) needs { Driver } fails { Error } {
+    assert levels.len() == i.levels.to_u64()
+    let total: u64 = 0
+    for l in levels { total += (l.len() + 15) / 16 * 16 }
+    let staging = g.buffer(total, COPY_FROM, false)?
+    g.send(i, levels, staging) catch {
+        e => {
+            g.free_buffer(move staging)
+            fail e
+        }
+    }
+    g.free_buffer(move staging)
+}
+
+priv fn Gpu.send(mut g: Gpu, i: Image, levels: Vec<Vec<u8>>, staging: Buffer) needs { Driver } fails { Error } {
+    let regions = Words {}
+    let offset: u64 = 0
+    let (w, h) = (i.w, i.h)
+    let size: u64 = match i.format { .Rgba8 => 4, .R8 => 1 }
+    for n in 0..levels.len() {
+        assert levels[n].len() == w.to_u64() * h.to_u64() * size
+        staging.write_bytes(offset, levels[n])
+        regions.p(offset)
+        for v in [0u32, 0, 1, n.to_u32(), 0, 1, 0, 0, 0, w, h, 1] { regions.u(v) }
+        offset += (levels[n].len() + 15) / 16 * 16
+        w = std.num.max(w / 2, 1)
+        h = std.num.max(h / 2, 1)
+    }
+    g.record()?
+    g.move_image(i, 0, 7, (1, 0), (0x1000, 0x1000))
+    let at = g.desk.put(regions)
+    Driver.copy_to_image(g.cmd, staging.handle, i.handle, 7, levels.len().to_u32(), at)
+    g.move_image(i, 7, 5, (0x1000, 0x1000), (0x80, 0x20))
+    g.run()?
+}
+
+/// Records a copy of a canvas whose pass ended with `After.Copy` into `to`.
+pub fn Gpu.copy_out(mut g: Gpu, i: Image, to: Buffer) needs { Driver } {
+    let r = Words {}
+    r.p(0)
+    for v in [0u32, 0, 1, 0, 0, 1, 0, 0, 0, i.w, i.h, 1] { r.u(v) }
+    let at = g.desk.put(r)
+    Driver.copy_to_buffer(g.cmd, i.handle, 6, to.handle, 1, at)
+    // the program may read it after `run`
+    let m = Words.bare(46)
+    m.u(0x1000)
+    m.u(0x2000)
+    let m_at = g.desk.put(m)
+    Driver.barrier(g.cmd, 0x1000, 0x4000, 0, 1, m_at, 0, 0, 0, 0)
+}

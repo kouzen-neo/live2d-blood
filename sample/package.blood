@@ -1,0 +1,8 @@
+/// `sample`: writes a small drawn face as a complete model folder, for tests and for a first try.
+/// The bytes are made here, so no one else's model is needed.
+Package {
+    name: "sample"
+    src: "."
+    caps: []
+    deps: [Dep { name: "image", source: .Blood }]
+}

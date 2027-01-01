@@ -1,0 +1,9 @@
+/// `live2d`: reads Live2D Cubism models (moc3 3.0 to 5.0) and turns parameter values into meshes to draw.
+/// No Cubism SDK, no FFI and no host access: the caller supplies file bytes and draws the result.
+/// Ported from Ayagami and Katashiro (MIT or Apache-2.0), see NOTICE.
+Package {
+    name: "live2d"
+    src: "."
+    caps: []
+    test_deps: [Dep { name: "sample" }]
+}

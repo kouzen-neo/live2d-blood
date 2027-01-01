@@ -1,0 +1,600 @@
+/// Turns parameter values into deformed meshes, colors and a draw order.
+namespace live2d
+
+/// Depths are cut to whole numbers; blending equal depths can land just below one.
+const DEPTH_NUDGE: f32 = 0.001
+/// A value this close to a keypoint counts as on it.
+const KEY_SNAP: f32 = 0.001
+
+/// x' = ax*x + bx*y + tx, y' = ay*x + by*y + ty
+@derive(Copy)
+struct Affine { ax: f32 = 1.0, ay: f32 = 0.0, bx: f32 = 0.0, by: f32 = 1.0, tx: f32 = 0.0, ty: f32 = 0.0 }
+
+@derive(Copy)
+struct Point { x: f32, y: f32 }
+
+fn Affine.at(a: Affine, x: f32, y: f32) -> Point {
+    Point { x: a.ax * x + a.bx * y + a.tx, y: a.ay * x + a.by * y + a.ty }
+}
+
+/// `a` after `b`.
+fn Affine.after(a: Affine, b: Affine) -> Affine {
+    Affine {
+        ax: a.ax * b.ax + a.bx * b.ay, ay: a.ay * b.ax + a.by * b.ay
+        bx: a.ax * b.bx + a.bx * b.by, by: a.ay * b.bx + a.by * b.by
+        tx: a.ax * b.tx + a.bx * b.ty + a.tx, ty: a.ay * b.tx + a.by * b.ty + a.ty
+    }
+}
+
+/// How an object is painted. Colors are multiply then screen.
+@derive(Copy)
+pub struct Look {
+    visible: bool = false
+    opacity: f32 = 0.0
+    mr: f32 = 1.0
+    mg: f32 = 1.0
+    mb: f32 = 1.0
+    sr: f32 = 0.0
+    sg: f32 = 0.0
+    sb: f32 = 0.0
+}
+
+fn unit(x: f32) -> f32 { std.f32.clamp(x, 0.0, 1.0) }
+
+fn Look.saturate(l: Look, visible: bool) -> Look {
+    Look { visible, opacity: unit(l.opacity), mr: unit(l.mr), mg: unit(l.mg), mb: unit(l.mb), sr: unit(l.sr), sg: unit(l.sg), sb: unit(l.sb) }
+}
+
+/// The look of something under `parent`.
+fn Look.under(l: Look, parent: Look) -> Look {
+    Look {
+        visible: l.visible && parent.visible
+        opacity: l.opacity * parent.opacity
+        mr: l.mr * parent.mr, mg: l.mg * parent.mg, mb: l.mb * parent.mb
+        sr: unit(l.sr + parent.sr), sg: unit(l.sg + parent.sg), sb: unit(l.sb + parent.sb)
+    }
+}
+
+/// Where a parameter sits between two keypoints; `hit` is false outside them.
+@derive(Copy)
+struct Key { hit: bool = false, index: u32 = 0, t: f32 = 0.0 }
+
+/// One deformer this frame. A warp's grid is in `Rig.grid` from `grid`.
+@derive(Copy)
+struct Bend {
+    look: Look = Look {}
+    warp: bool = false
+    scale: f32 = 1.0
+    /// A rotation's transform, or the plane a warp continues with outside its grid.
+    map: Affine = Affine {}
+    grid: u64 = 0
+    columns: u64 = 1
+    rows: u64 = 1
+    bilinear: bool = false
+}
+
+@derive(Copy)
+struct PartState { shows_meshes: bool = true, shows_deformers: bool = true, depth: i32 = 0, opacity: f32 = 1.0 }
+
+/// A form and how much of it goes into the blend.
+@derive(Copy)
+struct Share { form: u32, weight: f32 }
+
+pub struct Rig {
+    moc: Moc
+    /// Current parameter values, in the file's order.
+    values: Vec<f32>
+    /// What the caller multiplies each part's opacity with.
+    part_opacity: Vec<f32>
+    /// Each mesh's vertices, x and y alternating, in model units from the origin with y up. Mesh `i` starts at `vertex_start[i] * 2`.
+    vertices: Vec<f32>
+    vertex_start: Vec<u32>
+    looks: Vec<Look>
+    /// Mesh numbers, back to front.
+    order: Vec<u32>
+
+    priv depths: Vec<i32>
+    priv keys: Vec<Key>
+    priv blend_keys: Vec<Key>
+    priv limits: Vec<f32>
+    priv bends: Vec<Bend>
+    priv bend_order: Vec<u32>
+    priv grid: Vec<f32>
+    priv parts: Vec<PartState>
+    priv part_order: Vec<u32>
+    priv shares: Vec<Share>
+    /// For each object, 1 + its row in the blend table, or 0.
+    priv warp_blend: Vec<u32>
+    priv mesh_blend: Vec<u32>
+    priv part_blend: Vec<u32>
+    priv rotation_blend: Vec<u32>
+    priv glue_blend: Vec<u32>
+}
+
+/// Parents before children.
+priv fn parents_first(parent: Vec<u32>) -> Vec<u32> {
+    let depth: Vec<u32> = []
+    for i in 0..parent.len() {
+        let n: u32 = 0
+        let at = parent[i]
+        while at != NONE {
+            n += 1
+            at = parent[at.to_u64()]
+        }
+        depth.push(n)
+    }
+    let out: Vec<u32> = [i.to_u32() for i in 0..parent.len()]
+    out.sort_by_key { i => depth[i.to_u64()] }
+    out
+}
+
+priv fn blend_rows(b: Blends, n: u64) -> Vec<u32> {
+    let out = Vec.filled(n, 0u32)
+    for i in 0..b.owner.len() { out[b.owner[i].to_u64()] = i.to_u32() + 1 }
+    out
+}
+
+pub fn Rig.new(move moc: Moc) -> Rig {
+    let start: Vec<u32> = []
+    let total: u32 = 0
+    for n in moc.mesh_vertices {
+        start.push(total)
+        total += n
+    }
+    let bends: Vec<Bend> = []
+    let grid: u64 = 0
+    for i in 0..moc.deformer_id.len() {
+        let t = moc.deformer_typed[i].to_u64()
+        if moc.deformer_kind[i] == 0 {
+            bends.push(Bend {
+                warp: true, grid
+                columns: moc.warp_columns[t].to_u64(), rows: moc.warp_rows[t].to_u64()
+                bilinear: moc.warp_bilinear[t] != 0
+            })
+            grid += moc.warp_vertices[t].to_u64() * 2
+        } else {
+            bends.push(Bend {})
+        }
+    }
+    let meshes = moc.mesh_id.len()
+    let parts = moc.part_id.len()
+    Rig {
+        values: moc.param_default.clone()
+        part_opacity: Vec.filled(parts, 1.0f32)
+        vertices: Vec.filled(total.to_u64() * 2, 0.0f32)
+        vertex_start: move start
+        looks: Vec.filled(meshes, Look {})
+        order: []
+        depths: Vec.filled(meshes, 0i32)
+        keys: Vec.filled(moc.map_keys.start.len(), Key {})
+        blend_keys: Vec.filled(moc.blend_keys.start.len(), Key {})
+        limits: Vec.filled(moc.limit_param.len(), 1.0f32)
+        bends: move bends
+        bend_order: parents_first(moc.deformer_parent)
+        grid: Vec.filled(grid, 0.0f32)
+        parts: Vec.filled(parts, PartState {})
+        part_order: parents_first(moc.part_parent)
+        shares: []
+        warp_blend: blend_rows(moc.warp_blends, moc.warp_rows.len())
+        mesh_blend: blend_rows(moc.mesh_blends, meshes)
+        part_blend: blend_rows(moc.part_blends, parts)
+        rotation_blend: blend_rows(moc.rotation_blends, moc.rotation_angle.len())
+        glue_blend: blend_rows(moc.glue_blends, moc.glue_a.len())
+        moc: move moc
+    }
+}
+
+/// The visible meshes with a triangle over a point in model units, y up, back to front.
+pub fn Rig.meshes_at(r: Rig, x: f32, y: f32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for m in r.order {
+        let i = m.to_u64()
+        if !r.looks[i].visible || r.looks[i].opacity <= 0.0 { continue }
+        let at = r.vertex_start[i].to_u64()
+        let k = r.moc.mesh_indices.start[i].to_u64()
+        let end = k + r.moc.mesh_indices.count[i].to_u64()
+        while k + 2 < end {
+            let sides: [f32; 3] = [0.0, 0.0, 0.0]
+            for j in 0..3u64 {
+                let a = (at + r.moc.indices[k + j].to_u64()) * 2
+                let b = (at + r.moc.indices[k + (j + 1) % 3].to_u64()) * 2
+                sides[j] = (r.vertices[b] - r.vertices[a]) * (y - r.vertices[a + 1]) - (r.vertices[b + 1] - r.vertices[a + 1]) * (x - r.vertices[a])
+            }
+            if (sides[0] >= 0.0 && sides[1] >= 0.0 && sides[2] >= 0.0) || (sides[0] <= 0.0 && sides[1] <= 0.0 && sides[2] <= 0.0) {
+                out.push(i)
+                break
+            }
+            k += 3
+        }
+    }
+    out
+}
+
+/// The number of parameter `id`, to use with `values`.
+pub fn Rig.param(r: Rig, id: str) -> Option<u64> {
+    for i in 0..r.moc.param_id.len() { if r.moc.param_id[i] == id { return .Some(i) } }
+    .None
+}
+
+priv fn locate(points: Vec<f32>, from: u64, n: u64, value: f32) -> Key {
+    if n == 0 { return Key {} }
+    let first = points[from]
+    let last = points[from + n - 1]
+    if value < first - KEY_SNAP || value > last + KEY_SNAP { return Key {} }
+    if n == 1 || value <= first { return Key { hit: true } }
+    if value >= last { return Key { hit: true, index: (n - 1).to_u32() } }
+    for i in 0..n - 1 {
+        let a = points[from + i]
+        let b = points[from + i + 1]
+        if value >= b { continue }
+        if value - KEY_SNAP <= a { return Key { hit: true, index: i.to_u32() } }
+        if value + KEY_SNAP >= b { return Key { hit: true, index: i.to_u32() + 1 } }
+        return Key { hit: true, index: i.to_u32(), t: (value - a) / (b - a) }
+    }
+    Key { hit: true, index: (n - 1).to_u32() }
+}
+
+/// Fills `shares` with the forms to blend. False when a parameter is outside the keypoints: the object is hidden.
+priv fn Rig.pick(mut r: Rig, set: u32, first_form: u32, blends: Blends, blend_row: u32) -> bool {
+    r.shares.clear()
+    r.shares.push(Share { form: first_form, weight: 1.0 })
+    let s = set.to_u64()
+    let from = r.moc.key_sets.start[s].to_u64()
+    let stride: u32 = 1
+    for i in from..from + r.moc.key_sets.count[s].to_u64() {
+        let map = r.moc.key_map[i].to_u64()
+        let k = r.keys[map]
+        if !k.hit { return false }
+        let n = r.shares.len()
+        if k.t > 0.0 {
+            for j in 0..n {
+                let one = r.shares[j]
+                r.shares.push(Share { form: one.form + stride * (k.index + 1), weight: one.weight * k.t })
+            }
+        }
+        for j in 0..n {
+            let one = r.shares[j]
+            r.shares[j] = Share { form: one.form + stride * k.index, weight: one.weight * (1.0 - k.t) }
+        }
+        stride *= r.moc.map_keys.count[map]
+    }
+    if blend_row == 0 { return true }
+    let row = blend_row.to_u64() - 1
+    let first = blends.maps.start[row].to_u64()
+    for i in first..first + blends.maps.count[row].to_u64() {
+        let map = r.moc.blend_map[i].to_u64()
+        let k = r.blend_keys[map]
+        if !k.hit { return false }
+        let weight: f32 = 1.0
+        let lim = r.moc.blend_limits.start[i].to_u64()
+        for l in lim..lim + r.moc.blend_limits.count[i].to_u64() {
+            weight = std.f32.min(weight, r.limits[r.moc.limit_ref[l].to_u64()])
+        }
+        let neutral = r.moc.blend_neutral[map]
+        let form = r.moc.blend_forms.start[i]
+        if k.index != neutral && weight * (1.0 - k.t) > 0.0 { r.shares.push(Share { form: form + k.index, weight: weight * (1.0 - k.t) }) }
+        if k.index + 1 != neutral && weight * k.t > 0.0 { r.shares.push(Share { form: form + k.index + 1, weight: weight * k.t }) }
+    }
+    true
+}
+
+priv fn mix(shares: Vec<Share>, column: Vec<f32>) -> f32 {
+    let out: f32 = 0.0
+    for s in shares { out += column[s.form.to_u64()] * s.weight }
+    out
+}
+
+priv fn mix_look(m: Moc, shares: Vec<Share>, opacity: Vec<f32>, multiply: Vec<u32>, screen: Vec<u32>, visible: bool) -> Look {
+    let l = Look { mr: 0.0, mg: 0.0, mb: 0.0 }
+    for s in shares {
+        let f = s.form.to_u64()
+        let a = multiply[f].to_u64() * 3
+        let b = screen[f].to_u64() * 3
+        l.opacity += opacity[f] * s.weight
+        l.mr += m.multiply[a] * s.weight
+        l.mg += m.multiply[a + 1] * s.weight
+        l.mb += m.multiply[a + 2] * s.weight
+        l.sr += m.screen[b] * s.weight
+        l.sg += m.screen[b + 1] * s.weight
+        l.sb += m.screen[b + 2] * s.weight
+    }
+    l.saturate(visible)
+}
+
+/// Blends the forms' vertices into `out`.
+priv fn mix_points(coords: [f32], shares: Vec<Share>, starts: Vec<u32>, mut out: [f32]) {
+    let n = out.len()
+    let first = true
+    for s in shares {
+        let from = starts[s.form.to_u64()].to_u64()
+        let src = coords[from..from + n]
+        let w = s.weight
+        if first {
+            for i in 0..n { out[i] = src[i] * w }
+        } else {
+            for i in 0..n { out[i] += src[i] * w }
+        }
+        first = false
+    }
+}
+
+/// The plane through the middle of a grid, for points far outside it.
+priv fn plane(g: [f32], columns: u64, rows: u64) -> Affine {
+    let right = columns * 2
+    let below = (columns + 1) * rows * 2
+    let (ax, ay) = (g[0], g[1])
+    let (bx, by) = (g[right], g[right + 1])
+    let (cx, cy) = (g[below], g[below + 1])
+    let (dx, dy) = (g[below + right], g[below + right + 1])
+    let m = Affine {
+        ax: (bx - ax + dx - cx) / 2.0, ay: (by - ay + dy - cy) / 2.0
+        bx: (cx - ax + dx - bx) / 2.0, by: (cy - ay + dy - by) / 2.0
+    }
+    m.tx = (ax + bx + cx + dx) / 4.0 - (m.ax + m.bx) / 2.0
+    m.ty = (ay + by + cy + dy) / 4.0 - (m.ay + m.by) / 2.0
+    m
+}
+
+/// A grid point where 1 is the first row or column; 0 and the one past the end lie on a border far outside.
+priv fn outer(g: [f32], b: Bend, i: u64, j: u64) -> Point {
+    if i >= 1 && j >= 1 && i <= b.columns + 1 && j <= b.rows + 1 {
+        let at = ((b.columns + 1) * (j - 1) + (i - 1)) * 2
+        return Point { x: g[at], y: g[at + 1] }
+    }
+    let x = if i < 1 { -2.0f32 } else if i > b.columns + 1 { 3.0f32 } else { (i.to_f32() - 1.0) / b.columns.to_f32() }
+    let y = if j < 1 { -2.0f32 } else if j > b.rows + 1 { 3.0f32 } else { (j.to_f32() - 1.0) / b.rows.to_f32() }
+    b.map.at(x, y)
+}
+
+priv fn triangle(p00: Point, p01: Point, p10: Point, p11: Point, u: f32, v: f32) -> Point {
+    if u + v < 1.0 {
+        let k = 1.0 - (u + v)
+        return Point { x: k * p00.x + u * p01.x + v * p10.x, y: k * p00.y + u * p01.y + v * p10.y }
+    }
+    let (s, t) = (1.0 - u, 1.0 - v)
+    let k = 1.0 - (s + t)
+    Point { x: k * p11.x + s * p10.x + t * p01.x, y: k * p11.y + s * p10.y + t * p01.y }
+}
+
+/// Moves points from a deformer's space to its parent's.
+priv fn Bend.apply(b: Bend, grid: [f32], mut points: [f32]) {
+    let n = points.len() / 2
+    if !b.warp {
+        for i in 0..n {
+            let p = b.map.at(points[i * 2], points[i * 2 + 1])
+            points[i * 2] = p.x
+            points[i * 2 + 1] = p.y
+        }
+        return
+    }
+    let row = b.columns + 1
+    let g = grid[b.grid..b.grid + row * (b.rows + 1) * 2]
+    let (cols, rows) = (b.columns.to_f32(), b.rows.to_f32())
+    for i in 0..n {
+        let x = points[i * 2]
+        let y = points[i * 2 + 1]
+        let p = Point { x, y }
+        if x >= 0.0 && y >= 0.0 && x <= 1.0 && y <= 1.0 {
+            let (px, py) = (x * cols, y * rows)
+            let ix = std.num.min(px.to_u64(), b.columns - 1)
+            let iy = std.num.min(py.to_u64(), b.rows - 1)
+            let (u, v) = (px - ix.to_f32(), py - iy.to_f32())
+            let at = (row * iy + ix) * 2
+            let p00 = Point { x: g[at], y: g[at + 1] }
+            let p01 = Point { x: g[at + 2], y: g[at + 3] }
+            let p10 = Point { x: g[at + row * 2], y: g[at + row * 2 + 1] }
+            let p11 = Point { x: g[at + row * 2 + 2], y: g[at + row * 2 + 3] }
+            if b.bilinear {
+                let (ax, ay) = (p00.x + (p01.x - p00.x) * u, p00.y + (p01.y - p00.y) * u)
+                let (bx, by) = (p10.x + (p11.x - p10.x) * u, p10.y + (p11.y - p10.y) * u)
+                p = Point { x: ax + (bx - ax) * v, y: ay + (by - ay) * v }
+            } else {
+                p = triangle(p00, p01, p10, p11, u, v)
+            }
+        } else if !(x > -2.0 && y > -2.0 && x < 3.0 && y < 3.0) {
+            p = b.map.at(x, y)
+        } else {
+            let px = 1.0 + (if x < 0.0 { x / 2.0 } else if x > 1.0 { (x - 1.0) / 2.0 + cols } else { x * cols })
+            let py = 1.0 + (if y < 0.0 { y / 2.0 } else if y > 1.0 { (y - 1.0) / 2.0 + rows } else { y * rows })
+            let ix = std.num.min(px.to_u64(), b.columns + 1)
+            let iy = std.num.min(py.to_u64(), b.rows + 1)
+            p = triangle(outer(g, b, ix, iy), outer(g, b, ix + 1, iy), outer(g, b, ix, iy + 1), outer(g, b, ix + 1, iy + 1), px - ix.to_f32(), py - iy.to_f32())
+        }
+        points[i * 2] = p.x
+        points[i * 2 + 1] = p.y
+    }
+}
+
+priv fn whole(depth: f32) -> i32 { (std.f32.clamp(depth, 0.0, 1000.0) + DEPTH_NUDGE).to_i32() }
+
+/// Computes everything for the current `values`.
+pub fn Rig.update(mut r: Rig) {
+    r.place_keys()
+    for i in 0..r.part_order.len() { r.update_part(r.part_order[i].to_u64()) }
+    for i in 0..r.bend_order.len() { r.update_bend(r.bend_order[i].to_u64()) }
+    for i in 0..r.looks.len() { r.update_mesh(i) }
+    r.apply_glue()
+    r.to_units()
+    r.order.clear()
+    r.collect(0, 0)
+}
+
+priv fn Rig.place_keys(mut r: Rig) {
+    for i in 0..r.values.len() {
+        let v = r.values[i]
+        v = if std.f32.is_finite(v) { std.f32.clamp(v, r.moc.param_min[i], r.moc.param_max[i]) } else { r.moc.param_default[i] }
+        r.values[i] = v
+        let from = r.moc.param_maps.start[i].to_u64()
+        for k in from..from + r.moc.param_maps.count[i].to_u64() {
+            r.keys[k] = locate(r.moc.keypoints, r.moc.map_keys.start[k].to_u64(), r.moc.map_keys.count[k].to_u64(), v)
+        }
+        let more = r.moc.param_blend_maps.start[i].to_u64()
+        for k in more..more + r.moc.param_blend_maps.count[i].to_u64() {
+            r.blend_keys[k] = locate(r.moc.keypoints, r.moc.blend_keys.start[k].to_u64(), r.moc.blend_keys.count[k].to_u64(), v)
+        }
+    }
+    for i in 0..r.limits.len() {
+        let v = r.values[r.moc.limit_param[i].to_u64()]
+        let from = r.moc.limit_points.start[i].to_u64()
+        let n = r.moc.limit_points.count[i].to_u64()
+        if n == 0 { continue }
+        let out = r.moc.limit_weight[from + n - 1]
+        for j in from..from + n - 1 {
+            let (a, b) = (r.moc.limit_value[j], r.moc.limit_value[j + 1])
+            if v >= b { continue }
+            let (wa, wb) = (r.moc.limit_weight[j], r.moc.limit_weight[j + 1])
+            out = if v < a { wa } else { wa + (wb - wa) * (v - a) / (b - a) }
+            break
+        }
+        r.limits[i] = out
+    }
+}
+
+priv fn Rig.update_part(mut r: Rig, i: u64) {
+    let p = PartState {
+        shows_meshes: r.moc.part_shows_meshes[i] != 0
+        shows_deformers: r.moc.part_shows_deformers[i] != 0
+        opacity: r.part_opacity[i]
+    }
+    if r.pick(r.moc.part_keys[i], r.moc.part_forms.start[i], r.moc.part_blends, r.part_blend[i]) {
+        p.depth = whole(mix(r.shares, r.moc.part_form_depth))
+    }
+    let parent = r.moc.part_parent[i]
+    if parent != NONE {
+        let up = r.parts[parent.to_u64()]
+        p.shows_meshes = p.shows_meshes && up.shows_meshes
+        p.shows_deformers = p.shows_deformers && up.shows_deformers
+        p.opacity *= up.opacity
+    }
+    r.parts[i] = p
+}
+
+priv fn Rig.update_bend(mut r: Rig, i: u64) {
+    let b = r.bends[i]
+    b.look = Look {}
+    b.scale = 1.0
+    let parent = r.moc.deformer_parent[i]
+    let part = r.moc.deformer_part[i]
+    let visible = r.moc.deformer_visible[i] != 0
+        && (part == NONE || r.parts[part.to_u64()].shows_deformers)
+        && (parent == NONE || r.bends[parent.to_u64()].look.visible)
+    let t = r.moc.deformer_typed[i].to_u64()
+    let keys = r.moc.deformer_keys[i]
+    if b.warp {
+        if visible && r.pick(keys, r.moc.warp_forms.start[t], r.moc.warp_blends, r.warp_blend[t]) {
+            b.look = mix_look(r.moc, r.shares, r.moc.warp_form_opacity, r.moc.warp_form_multiply, r.moc.warp_form_screen, true)
+            let end = b.grid + (b.columns + 1) * (b.rows + 1) * 2
+            // the parent's grid is in the same buffer, so the new one is built aside
+            let g = Vec.filled(end - b.grid, 0.0f32)
+            mix_points(r.moc.coords, r.shares, r.moc.warp_form_start, mut g)
+            if parent != NONE {
+                let up = r.bends[parent.to_u64()]
+                b.scale = up.scale
+                b.look = b.look.under(up.look)
+                up.apply(r.grid, mut g)
+            }
+            b.map = plane(g, b.columns, b.rows)
+            for j in 0..g.len() { r.grid[b.grid + j] = g[j] }
+        }
+    } else if visible && r.pick(keys, r.moc.rotation_forms.start[t], r.moc.rotation_blends, r.rotation_blend[t]) {
+        b.look = mix_look(r.moc, r.shares, r.moc.rotation_form_opacity, r.moc.rotation_form_multiply, r.moc.rotation_form_screen, true)
+        let first = r.shares[0].form.to_u64()
+        let scale = mix(r.shares, r.moc.rotation_form_scale)
+        let sx = if r.moc.rotation_form_flip_x[first] != 0 { -scale } else { scale }
+        let sy = if r.moc.rotation_form_flip_y[first] != 0 { -scale } else { scale }
+        let angle = (mix(r.shares, r.moc.rotation_form_angle) + r.moc.rotation_angle[t]) * std.f32.PI / 180.0
+        let (s, c) = std.f32.sin_cos(angle)
+        b.scale = scale
+        b.map = Affine {
+            ax: c * sx, ay: s * sx, bx: -s * sy, by: c * sy
+            tx: mix(r.shares, r.moc.rotation_form_x), ty: mix(r.shares, r.moc.rotation_form_y)
+        }
+        if parent != NONE {
+            let up = r.bends[parent.to_u64()]
+            b.scale *= up.scale
+            b.look = b.look.under(up.look)
+            if up.warp {
+                // the grid turns the rotation by however it turns "up" at its center
+                let two: [f32; 4] = [b.map.tx, b.map.ty, b.map.tx, b.map.ty - 0.1]
+                up.apply(r.grid, mut two)
+                let (dx, dy) = (two[2] - two[0], two[3] - two[1])
+                let turn = if dx != 0.0 || dy != 0.0 { std.f32.atan2(dx, -dy) } else { 0.0f32 }
+                let (ts, tc) = std.f32.sin_cos(turn)
+                let turned = Affine { ax: tc * up.scale, ay: ts * up.scale, bx: -ts * up.scale, by: tc * up.scale }
+                let local = Affine { tx: 0.0, ty: 0.0, ..b.map }
+                b.map = turned.after(local)
+                b.map.tx = two[0]
+                b.map.ty = two[1]
+            } else {
+                b.map = up.map.after(b.map)
+            }
+        }
+    }
+    r.bends[i] = b
+}
+
+priv fn Rig.update_mesh(mut r: Rig, i: u64) {
+    r.looks[i] = Look {}
+    r.depths[i] = 0
+    let part = r.moc.mesh_part[i]
+    let bend = r.moc.mesh_deformer[i]
+    let n = r.moc.mesh_vertices[i].to_u64()
+    if n == 0 || r.moc.mesh_indices.count[i] == 0 { return }
+    if part != NONE && !r.parts[part.to_u64()].shows_meshes { return }
+    if bend != NONE && !r.bends[bend.to_u64()].look.visible { return }
+    if !r.pick(r.moc.mesh_keys[i], r.moc.mesh_forms.start[i], r.moc.mesh_blends, r.mesh_blend[i]) { return }
+    let look = mix_look(r.moc, r.shares, r.moc.mesh_form_opacity, r.moc.mesh_form_multiply, r.moc.mesh_form_screen, r.moc.mesh_visible[i] != 0)
+    r.depths[i] = whole(mix(r.shares, r.moc.mesh_form_depth))
+    let from = r.vertex_start[i].to_u64() * 2
+    let out = r.vertices.slice_mut(from, from + n * 2)
+    mix_points(r.moc.coords, r.shares, r.moc.mesh_form_start, mut out)
+    if bend != NONE {
+        let up = r.bends[bend.to_u64()]
+        look = look.under(up.look)
+        up.apply(r.grid, mut out)
+    }
+    if part != NONE { look.opacity *= r.parts[part.to_u64()].opacity }
+    r.looks[i] = look
+}
+
+/// Glue pulls the shared edge of two meshes together.
+priv fn Rig.apply_glue(mut r: Rig) {
+    for g in 0..r.moc.glue_a.len() {
+        let (a, b) = (r.moc.glue_a[g].to_u64(), r.moc.glue_b[g].to_u64())
+        if !r.looks[a].visible && !r.looks[b].visible { continue }
+        if !r.pick(r.moc.glue_keys[g], r.moc.glue_forms.start[g], r.moc.glue_blends, r.glue_blend[g]) { continue }
+        let strength = mix(r.shares, r.moc.glue_form_strength)
+        let from = r.moc.glue_coords.start[g].to_u64()
+        for k in 0..r.moc.glue_coords.count[g].to_u64() / 2 {
+            let at = from + k * 2
+            let p = (r.vertex_start[a] + r.moc.glue_vertex[at]).to_u64() * 2
+            let q = (r.vertex_start[b] + r.moc.glue_vertex[at + 1]).to_u64() * 2
+            for axis in 0..2u64 {
+                let (u, v) = (r.vertices[p + axis], r.vertices[q + axis])
+                r.vertices[p + axis] = u + (v - u) * r.moc.glue_weight[at] * strength
+                r.vertices[q + axis] = v + (u - v) * r.moc.glue_weight[at + 1] * strength
+            }
+        }
+    }
+}
+
+priv fn Rig.to_units(mut r: Rig) {
+    for i in 0..r.vertices.len() / 2 {
+        r.vertices[i * 2 + 1] = -r.vertices[i * 2 + 1]
+    }
+}
+
+/// Walks a draw group back to front; equal depths keep the file's order.
+priv fn Rig.collect(mut r: Rig, group: u64, level: u32) {
+    if level > 64 { return }
+    let from = r.moc.group_items.start[group].to_u64()
+    let items: Vec<(i32, u64)> = []
+    for i in from..from + r.moc.group_items.count[group].to_u64() {
+        let child = r.moc.item_child[i].to_u64()
+        items.push((if r.moc.item_kind[i] == 0 { r.depths[child] } else { r.parts[child].depth }, i))
+    }
+    items.sort_by_key { it => it.0 }
+    for it in items {
+        if r.moc.item_kind[it.1] == 0 { r.order.push(r.moc.item_child[it.1]) } else { r.collect(r.moc.item_group[it.1].to_u64(), level + 1) }
+    }
+}

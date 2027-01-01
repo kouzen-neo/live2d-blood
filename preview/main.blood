@@ -1,0 +1,182 @@
+/// Draws one moment of a model to a PNG.
+namespace preview
+
+const SMOOTH: u64 = 2
+const FRAME: f32 = 1.0 / 60.0
+
+const USAGE: str = "usage: preview sample FOLDER\n       preview MODEL.model3.json OUT.png WIDTH HEIGHT [face] [gpu] [expr=NAME] [motion=NAME] [at=SECONDS] [voice=0..1] [look=X,Y]"
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let args = std.os.args()
+    let skip: u64 = if args.len() > 0 && !args[0].ends_with(".model3.json") && args[0] != "sample" { 1 } else { 0 }
+    if args.len() == skip + 2 && args[skip] == "sample" {
+        return report(try write_sample(args[skip + 1]))
+    }
+    if args.len() < skip + 4 {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    report(provide { vulkan.Driver } { try draw(args[skip..args.len()]) })
+}
+
+priv fn report(move done: Result<(), live2d_load.Problem>) -> u8 needs { std.sys.Stdio } {
+    match move done {
+        .Ok(_) => 0
+        .Err(e) => {
+            std.sys.Stdio.eprintln("preview: ${e.text}")
+            1
+        }
+    }
+}
+
+/// A small model to try the other commands with.
+priv fn write_sample(dir: str) needs { std.sys.Fs } fails { live2d_load.Problem } {
+    std.sys.Fs.make_dir_all(dir) catch { e => fail live2d_load.Problem { text: "$dir: $e" } }
+    for f in sample.files() catch { e => fail live2d_load.Problem { text: "$e" } } {
+        std.sys.Fs.write_atomic("$dir/${f.name}", f.bytes) catch { e => fail live2d_load.Problem { text: "$dir/${f.name}: $e" } }
+    }
+}
+
+priv fn number(s: str) -> f32 fails { live2d_load.Problem } {
+    std.num.parse_f32(s) catch { _ => fail live2d_load.Problem { text: "$s is not a number" } }
+}
+
+priv fn draw(args: [str]) needs { vulkan.Driver, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { live2d_load.Problem } {
+    let model = live2d_load.open(args[0])?
+    let (w, h) = (number(args[2])?.to_u64(), number(args[3])?.to_u64())
+    let (seconds, close, gpu) = (0.0f32, false, false)
+    for i in 4..args.len() {
+        if args[i] == "face" {
+            close = true
+            continue
+        }
+        if args[i] == "gpu" {
+            gpu = true
+            continue
+        }
+        let eq = args[i].find("=") ?? fail live2d_load.Problem { text: USAGE.clone() }
+        let key = args[i][0..eq]
+        let value = args[i][eq + 1..args[i].len()]
+        if key == "expr" {
+            let e = model.actor.expression(value)
+            if e.is_none() { fail live2d_load.Problem { text: "no expression $value" } }
+            model.actor.wear(e)
+        } else if key == "motion" {
+            let m = model.actor.motion(value) ?? fail live2d_load.Problem { text: "no motion $value" }
+            model.actor.play(m)
+        } else if key == "at" {
+            seconds = number(value)?
+        } else if key == "voice" {
+            model.actor.voice = number(value)?
+        } else if key == "look" {
+            let comma = value.find(",") ?? fail live2d_load.Problem { text: USAGE.clone() }
+            model.actor.look_x = number(value[0..comma])?
+            model.actor.look_y = number(value[comma + 1..value.len()])?
+        } else {
+            fail live2d_load.Problem { text: USAGE.clone() }
+        }
+    }
+    let frames = (seconds / FRAME).to_u32() + 1
+    let began = std.sys.Clock.now()
+    for _ in 0..frames { model.actor.update(FRAME) }
+    let each = (std.sys.Clock.now() - began) / frames.to_u64() / 1000
+    std.sys.Stdio.eprintln("$frames frames, $each us each to move the model")
+    let pixels = if gpu { on_gpu(model, w, h, close)? } else { on_cpu(model, w, h, close) }
+    let out = image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move pixels }
+    let bytes = image.png_encode(out) catch { e => fail live2d_load.Problem { text: "$e" } }
+    std.sys.Fs.write_atomic(args[1], bytes) catch { e => fail live2d_load.Problem { text: "${args[1]}: $e" } }
+}
+
+const BACK: f32 = 0.22
+
+priv fn on_cpu(model: live2d_load.Loaded, w: u64, h: u64, close: bool) -> Vec<u8> {
+    let textures: Vec<raster.Texture> = [raster.Texture.new(t.w.to_u64(), t.h.to_u64(), t.pixels) for t in model.textures]
+    let s = raster.Surface.new(w * SMOOTH, h * SMOOTH)
+    s.fill(BACK, BACK, BACK, 1.0)
+    paint(model.actor.rig, textures, frame(model.actor.rig, s.w, s.h, close), mut s)
+    s.to_rgba(SMOOTH)
+}
+
+priv fn on_gpu(model: live2d_load.Loaded, w: u64, h: u64, close: bool) -> Vec<u8> needs { vulkan.Driver, std.sys.Stdio, std.sys.Clock } fails { live2d_load.Problem } {
+    let textures: Vec<live2d_gpu.Pixels> = [live2d_gpu.Pixels.new(t.w, t.h, t.pixels, 8192) for t in model.textures]
+    let p = live2d_gpu.Painter.new(model.actor.rig, textures) catch { e => fail live2d_load.Problem { text: e.text() } }
+    let out = Vec.filled(w * h * 4, 0u8)
+    let at = frame(model.actor.rig, w, h, close)
+    let began = std.sys.Clock.now()
+    for i in 0..61u32 {
+        // the first one also makes the images
+        if i == 1 { began = std.sys.Clock.now() }
+        p.paint(model.actor.rig, w.to_u32(), h.to_u32(), at, [BACK, BACK, BACK, 1.0], mut out) catch { e => fail live2d_load.Problem { text: e.text() } }
+    }
+    std.sys.Stdio.eprintln("${p.gpu.name}: ${(std.sys.Clock.now() - began) / 60000} us to draw")
+    p.close()
+    out
+}
+
+/// The whole model as large as fits, or the top third of it.
+priv fn frame(rig: live2d.Rig, w: u64, h: u64, close: bool) -> live2d_gpu.View {
+    let (left, top, right, bottom) = (std.f32.INFINITY, std.f32.INFINITY, -std.f32.INFINITY, -std.f32.INFINITY)
+    for m in rig.order {
+        let i = m.to_u64()
+        if !rig.looks[i].visible || rig.looks[i].opacity <= 0.0 { continue }
+        let at = rig.vertex_start[i].to_u64()
+        for v in at..at + rig.moc.mesh_vertices[i].to_u64() {
+            left = std.f32.min(left, rig.vertices[v * 2])
+            right = std.f32.max(right, rig.vertices[v * 2])
+            top = std.f32.min(top, -rig.vertices[v * 2 + 1])
+            bottom = std.f32.max(bottom, -rig.vertices[v * 2 + 1])
+        }
+    }
+    if close { bottom = top + (bottom - top) * 0.34 }
+    let k = std.f32.min(w.to_f32() / (right - left), h.to_f32() / (bottom - top)) * 0.96
+    let (cx, cy) = ((left + right) / 2.0, (top + bottom) / 2.0)
+    live2d_gpu.View { scale: k, x: w.to_f32() / 2.0 - cx * k, y: h.to_f32() / 2.0 - cy * k }
+}
+
+priv fn paint(rig: live2d.Rig, textures: Vec<raster.Texture>, at: live2d_gpu.View, mut s: raster.Surface) {
+    let xy: Vec<f32> = Vec.with_capacity<f32>(rig.vertices.len())
+    for v in 0..rig.vertices.len() / 2 {
+        xy.push(rig.vertices[v * 2] * at.scale + at.x)
+        xy.push(-rig.vertices[v * 2 + 1] * at.scale + at.y)
+    }
+    let mask: Vec<f32> = []
+    for m in rig.order {
+        let i = m.to_u64()
+        let l = rig.looks[i]
+        if !l.visible || l.opacity <= 0.0 { continue }
+        mask.clear()
+        let clips = rig.moc.mesh_clips.count[i].to_u64()
+        if clips > 0 {
+            mask = Vec.filled(s.w * s.h, 0.0f32)
+            let from = rig.moc.mesh_clips.start[i].to_u64()
+            for c in from..from + clips {
+                if rig.moc.clip_mesh[c] == live2d.NONE { continue }
+                let j = rig.moc.clip_mesh[c].to_u64()
+                raster.cover(mut mask, s.w, s.h, textures[rig.moc.mesh_texture[j].to_u64()], points(rig, xy, j), uvs(rig, j), indices(rig, j))
+            }
+        }
+        let flags = rig.moc.mesh_flags[i]
+        s.draw(textures[rig.moc.mesh_texture[i].to_u64()], points(rig, xy, i), uvs(rig, i), indices(rig, i), raster.Paint {
+            blend: match flags & 3 { 1 => .Add, 2 => .Multiply, _ => .Normal }
+            opacity: l.opacity
+            multiply: [l.mr, l.mg, l.mb]
+            screen: [l.sr, l.sg, l.sb]
+            invert_mask: (flags & 8) != 0
+        }, mask)
+    }
+}
+
+priv fn points(rig: live2d.Rig, xy: [f32], i: u64) -> [f32] from { xy } {
+    let at = rig.vertex_start[i].to_u64() * 2
+    xy[at..at + rig.moc.mesh_vertices[i].to_u64() * 2]
+}
+
+priv fn uvs(rig: live2d.Rig, i: u64) -> [f32] from { rig } {
+    let at = rig.moc.mesh_uv[i].to_u64()
+    rig.moc.uvs[at..at + rig.moc.mesh_vertices[i].to_u64() * 2]
+}
+
+priv fn indices(rig: live2d.Rig, i: u64) -> [u32] from { rig } {
+    let at = rig.moc.mesh_indices.start[i].to_u64()
+    rig.moc.indices[at..at + rig.moc.mesh_indices.count[i].to_u64()]
+}

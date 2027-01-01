@@ -1,0 +1,176 @@
+/// motion3.json: parameter values over time.
+namespace live2d
+
+pub enum FileError { BadJson, Missing { what: str } }
+
+pub fn FileError.text(e: FileError) -> str {
+    match e {
+        .BadJson => "not valid JSON"
+        .Missing { what } => "$what is missing or has the wrong type"
+    }
+}
+
+fn number(c: std.json.Cursor, key: str) -> f32 fails { FileError } {
+    let at = c.field(key) catch { _ => fail .Missing { what: key.clone() } }
+    let v = at.as_f64() catch { _ => fail .Missing { what: key.clone() } }
+    if !std.f64.is_finite(v) { fail .Missing { what: key.clone() } }
+    v.to_f32()
+}
+
+fn number_or(c: std.json.Cursor, key: str, fallback: f32) -> f32 fails { FileError } {
+    let has = c.opt_field(key) catch { _ => fail .BadJson }
+    if has.is_some() { number(c, key)? } else { fallback }
+}
+
+fn string(c: std.json.Cursor, key: str) -> str fails { FileError } {
+    let at = c.field(key) catch { _ => fail .Missing { what: key.clone() } }
+    at.as_str() catch { _ => fail .Missing { what: key.clone() } }
+}
+
+fn list(c: std.json.Cursor, key: str) -> std.json.Cursor fails { FileError } {
+    let at = c.field(key) catch { _ => fail .Missing { what: key.clone() } }
+    let kind = at.kind() catch { _ => fail .BadJson }
+    if kind != .Array { fail .Missing { what: key.clone() } }
+    at
+}
+
+fn next(mut c: std.json.Cursor) -> Option<std.json.Cursor> fails { FileError } {
+    c.next_elem() catch { _ => fail .BadJson }
+}
+
+enum Shape { Line, Curve, Step, StepEarly }
+
+/// From (t0, v0) to (t1, v1); the middle points matter for `Curve` only.
+struct Piece { shape: Shape, t0: f32, v0: f32, ta: f32, va: f32, tb: f32, vb: f32, t1: f32, v1: f32 }
+
+struct Curve { param: u64, pieces: Vec<Piece> }
+
+pub struct Motion {
+    duration: f32
+    fade_in: f32
+    fade_out: f32
+    priv even: bool
+    priv curves: Vec<Curve>
+}
+
+/// Curves for parameters the model lacks are left out.
+pub fn Motion.parse(json: [u8], rig: Rig) -> Motion fails { FileError } {
+    let doc = std.json.Cursor.new(json)
+    let meta = doc.field("Meta") catch { _ => fail .Missing { what: "Meta" } }
+    let duration = number(meta, "Duration")?
+    // a loop shorter than this would never catch up with the clock
+    if !(duration >= 0.001) { fail .Missing { what: "Duration" } }
+    let curves: Vec<Curve> = []
+    let all = list(doc, "Curves")?
+    while next(mut all)? is .Some(c) {
+        if string(c, "Target")? != "Parameter" { continue }
+        let param = match rig.param(string(c, "Id")?) { .Some(p) => p, .None => continue }
+        let nums: Vec<f32> = []
+        let seg = list(c, "Segments")?
+        while next(mut seg)? is .Some(n) {
+            let v = n.as_f64() catch { _ => fail .Missing { what: "Segments" } }
+            nums.push(v.to_f32())
+        }
+        curves.push(Curve { param, pieces: pieces(nums)? })
+    }
+    Motion {
+        duration
+        fade_in: number_or(meta, "FadeInTime", 0.5)?
+        fade_out: number_or(meta, "FadeOutTime", 0.5)?
+        even: meta.bool_or("AreBeziersRestricted", false) catch { _ => fail .BadJson }
+        curves: move curves
+    }
+}
+
+priv fn pieces(n: Vec<f32>) -> Vec<Piece> fails { FileError } {
+    if n.len() < 2 { fail .Missing { what: "Segments" } }
+    let out: Vec<Piece> = []
+    let (t, v) = (n[0], n[1])
+    let at: u64 = 2
+    while at < n.len() {
+        let kind = n[at].to_i32()
+        let size: u64 = if kind == 1 { 7 } else { 3 }
+        if at + size > n.len() || kind < 0 || kind > 3 { fail .Missing { what: "Segments" } }
+        let (t1, v1) = (n[at + size - 2], n[at + size - 1])
+        let p = Piece { shape: .Line, t0: t, v0: v, ta: t, va: v, tb: t1, vb: v1, t1, v1 }
+        match kind {
+            1 => {
+                p.shape = .Curve
+                p.ta = n[at + 1]
+                p.va = n[at + 2]
+                p.tb = n[at + 3]
+                p.vb = n[at + 4]
+            }
+            2 => p.shape = .Step
+            3 => p.shape = .StepEarly
+            _ => {}
+        }
+        out.push(move p)
+        t = t1
+        v = v1
+        at += size
+    }
+    if out.len() == 0 { out.push(Piece { shape: .Step, t0: t, v0: v, ta: t, va: v, tb: t, vb: v, t1: t, v1: v }) }
+    out
+}
+
+priv fn bezier(a: f32, b: f32, c: f32, d: f32, t: f32) -> f32 {
+    let s = 1.0 - t
+    s * s * s * a + 3.0 * s * s * t * b + 3.0 * s * t * t * c + t * t * t * d
+}
+
+priv fn Piece.at(p: Piece, time: f32, even: bool) -> f32 {
+    let span = p.t1 - p.t0
+    let t = if span > 0.0 { std.f32.clamp((time - p.t0) / span, 0.0, 1.0) } else { 1.0f32 }
+    match p.shape {
+        .Line => p.v0 + (p.v1 - p.v0) * t
+        .Step => if t >= 1.0 { p.v1 } else { p.v0 }
+        .StepEarly => if t > 0.0 { p.v1 } else { p.v0 }
+        .Curve => {
+            if !even {
+                // the handles bend time too, so look for the point at this time
+                let (low, high) = (0.0f32, 1.0f32)
+                for _ in 0..20u32 {
+                    t = (low + high) / 2.0
+                    if bezier(p.t0, p.ta, p.tb, p.t1, t) < time { low = t } else { high = t }
+                }
+            }
+            bezier(p.v0, p.va, p.vb, p.v1, t)
+        }
+    }
+}
+
+priv fn Curve.at(c: Curve, time: f32, even: bool) -> f32 {
+    // the last piece that has started
+    let (low, high): (u64, u64) = (0, c.pieces.len())
+    while high - low > 1 {
+        let mid = (low + high) / 2
+        if c.pieces[mid].t0 <= time { low = mid } else { high = mid }
+    }
+    c.pieces[low].at(time, even)
+}
+
+/// Mixes the motion's values at `time` into `values`.
+pub fn Motion.apply(m: Motion, time: f32, weight: f32, mut values: [f32]) {
+    for c in m.curves {
+        let v = c.at(time, m.even)
+        values[c.param] += (v - values[c.param]) * weight
+    }
+}
+
+test "motion pieces follow lines, steps and curves" {
+    // from 0 to 10 in a line, a step held until 2, an early step, then a curve
+    let p = pieces([0.0, 0.0, 0.0, 1.0, 10.0, 2.0, 2.0, 20.0, 3.0, 3.0, 30.0, 1.0, 3.25, 30.0, 3.75, 40.0, 4.0, 40.0])?
+    let c = Curve { param: 0, pieces: move p }
+    assert c.at(0.5, false) == 5.0
+    assert c.at(1.5, false) == 10.0
+    assert c.at(2.5, false) == 30.0
+    assert (c.at(3.5, false) - 35.0).abs() < 0.1
+    assert c.at(9.0, false) == 40.0
+}
+
+test "cut off motion pieces are refused" {
+    assert (try pieces([0.0])) is .Err(_)
+    assert (try pieces([0.0, 0.0, 1.0, 1.0])) is .Err(_)
+    assert (try pieces([0.0, 0.0, 7.0, 1.0, 1.0])) is .Err(_)
+}

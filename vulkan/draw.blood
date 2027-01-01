@@ -1,0 +1,327 @@
+/// Render passes, pipelines and draw calls.
+namespace vulkan
+
+/// What happens to a canvas once it is drawn.
+@derive(Copy)
+pub enum After { Sample, Copy }
+
+pub struct Pass { priv handle: u64, priv resolves: bool, priv samples: u32 }
+
+/// A pass that clears one canvas and draws on it. With `samples` above 1 it smooths edges: the
+/// target then has a second image of `Use.Samples`.
+pub fn Gpu.pass(mut g: Gpu, format: Format, samples: u32, after: After) -> Pass needs { Driver } fails { Error } {
+    g.desk.clear()
+    let last: u32 = match after { .Sample => 5, .Copy => 6 }
+    let smooth = samples > 1
+    let all = Words {}
+    // format, samples, load, store, stencil load and store, layout before and after
+    if smooth {
+        for v in [0u32, format.code(), samples, 1, 1, 2, 1, 0, 2] { all.u(v) }
+        for v in [0u32, format.code(), 1, 2, 0, 2, 1, 0, last] { all.u(v) }
+    } else {
+        for v in [0u32, format.code(), 1, 1, 0, 2, 1, 0, last] { all.u(v) }
+    }
+    let all_at = g.desk.put(all)
+    let color_at = g.desk.put(words([0, 2]))
+    let resolve_at = if smooth { g.desk.put(words([1, 2])) } else { 0u64 }
+    let sub = words([0, 0, 0])
+    sub.p(0)
+    sub.u(1)
+    sub.p(color_at)
+    sub.p(resolve_at)
+    sub.p(0)
+    sub.u(0)
+    sub.p(0)
+    let sub_at = g.desk.put(sub)
+    let (next_stage, next_access): (u32, u32) = match after { .Sample => (0x80, 0x20), .Copy => (0x1000, 0x800) }
+    // earlier passes finish with what this one samples or overwrites; later work waits for this one
+    let order = words([
+        0xffff_ffff, 0, 0x1480, 0x480, 0x100, 0x120, 0
+        0, 0xffff_ffff, 0x400, next_stage, 0x100, next_access, 0
+    ])
+    let order_at = g.desk.put(order)
+    let info = Words.head(38)
+    info.u(if smooth { 2 } else { 1 })
+    info.p(all_at)
+    info.u(1)
+    info.p(sub_at)
+    info.u(2)
+    info.p(order_at)
+    let at = g.desk.put(info)
+    let p = Pass { handle: 0, resolves: smooth, samples }
+    ok(Driver.create_pass(g.device, at, 0, mut p.handle), "make a render pass")?
+    p
+}
+
+pub fn Gpu.free_pass(g: Gpu, move p: Pass) needs { Driver } { Driver.destroy_pass(g.device, p.handle, 0) }
+
+/// The images one pass draws on.
+pub struct Target { w: u32, h: u32, priv handle: u64 }
+
+pub fn Gpu.target(mut g: Gpu, pass: Pass, canvas: Image) -> Target needs { Driver } fails { Error } {
+    let views = Words {}
+    views.p(canvas.view_)
+    g.frame(pass, canvas, views)?
+}
+
+/// For a pass with samples.
+pub fn Gpu.smooth_target(mut g: Gpu, pass: Pass, canvas: Image, samples: Image) -> Target needs { Driver } fails { Error } {
+    let views = Words {}
+    views.p(samples.view_)
+    views.p(canvas.view_)
+    g.frame(pass, canvas, views)?
+}
+
+priv fn Gpu.frame(mut g: Gpu, pass: Pass, canvas: Image, views: Words) -> Target needs { Driver } fails { Error } {
+    g.desk.clear()
+    let count = (views.w.len() / 2).to_u32()
+    assert (count == 2) == pass.resolves
+    let views_at = g.desk.put(views)
+    let info = Words.head(37)
+    info.p(pass.handle)
+    info.u(count)
+    info.p(views_at)
+    info.u(canvas.w)
+    info.u(canvas.h)
+    info.u(1)
+    let at = g.desk.put(info)
+    let t = Target { w: canvas.w, h: canvas.h, handle: 0 }
+    ok(Driver.create_framebuffer(g.device, at, 0, mut t.handle), "make a framebuffer")?
+    t
+}
+
+pub fn Gpu.free_target(g: Gpu, move t: Target) needs { Driver } { Driver.destroy_framebuffer(g.device, t.handle, 0) }
+
+/// Textures shaders can use: each is a set with one texture at binding 0.
+pub struct Textures { priv layout: u64, priv pool: u64 }
+
+@derive(Copy)
+pub struct Bound { priv set: u64 }
+
+pub fn Gpu.textures(mut g: Gpu, room: u32) -> Textures needs { Driver } fails { Error } {
+    g.desk.clear()
+    // binding 0, a texture with its sampler, one of it, for fragment shaders
+    let one = words([0, 1, 1, 16])
+    one.p(0)
+    let one_at = g.desk.put(one)
+    let info = Words.head(32)
+    info.u(1)
+    info.p(one_at)
+    let at = g.desk.put(info)
+    let t = Textures { layout: 0, pool: 0 }
+    ok(Driver.create_set_layout(g.device, at, 0, mut t.layout), "make a set layout")?
+    let size_at = g.desk.put(words([1, room]))
+    let pool = Words.head(33)
+    pool.u(room)
+    pool.u(1)
+    pool.p(size_at)
+    let pool_at = g.desk.put(pool)
+    ok(Driver.create_sets(g.device, pool_at, 0, mut t.pool), "make a set pool") catch {
+        e => {
+            Driver.destroy_set_layout(g.device, t.layout, 0)
+            fail e
+        }
+    }
+    t
+}
+
+pub fn Gpu.free_textures(g: Gpu, move t: Textures) needs { Driver } {
+    Driver.destroy_sets(g.device, t.pool, 0)
+    Driver.destroy_set_layout(g.device, t.layout, 0)
+}
+
+/// Stays usable while `t`, the image and the sampler do.
+pub fn Gpu.bind(mut g: Gpu, t: Textures, image: Image, sampler: Sampler) -> Bound needs { Driver } fails { Error } {
+    g.desk.clear()
+    let list = Words {}
+    list.p(t.layout)
+    let list_at = g.desk.put(list)
+    let info = Words.bare(34)
+    info.p(t.pool)
+    info.u(1)
+    info.p(list_at)
+    let at = g.desk.put(info)
+    let b = Bound { set: 0 }
+    ok(Driver.allocate_set(g.device, at, mut b.set), "make a texture set")?
+    let pic = Words {}
+    pic.p(sampler.handle)
+    pic.p(image.view_)
+    pic.u(5)
+    let pic_at = g.desk.put(pic)
+    let write = Words.bare(35)
+    write.p(b.set)
+    write.u(0)
+    write.u(0)
+    write.u(1)
+    write.u(1)
+    write.p(pic_at)
+    write.p(0)
+    write.p(0)
+    let write_at = g.desk.put(write)
+    Driver.update_sets(g.device, 1, write_at, 0, 0)
+    b
+}
+
+/// How a mesh mixes with what is there. Colors are premultiplied.
+@derive(Copy)
+pub enum Blend { Over, Add, Multiply, Cover }
+
+pub struct Pipeline { priv handle: u64, priv layout: u64 }
+
+/// Triangles with a vec2 position and a vec2 texture place, in two buffers. The shaders take
+/// `pushed` floats and `sets` texture sets.
+pub fn Gpu.pipeline(mut g: Gpu, pass: Pass, vertex: [u32], fragment: [u32], blend: Blend, textures: Textures, sets: u32, pushed: u32) -> Pipeline needs { Driver } fails { Error } {
+    g.desk.clear()
+    let p = Pipeline { handle: 0, layout: 0 }
+    let layouts = Words {}
+    for _ in 0..sets { layouts.p(textures.layout) }
+    let layouts_at = g.desk.put(layouts)
+    let range_at = g.desk.put(words([17, 0, pushed * 4]))
+    let info = Words.head(30)
+    info.u(sets)
+    info.p(layouts_at)
+    info.u(1)
+    info.p(range_at)
+    let at = g.desk.put(info)
+    ok(Driver.create_layout(g.device, at, 0, mut p.layout), "make a pipeline layout")?
+    let v: u64 = 0
+    let f: u64 = 0
+    let made = g.assemble(mut p, pass, vertex, fragment, blend, mut v, mut f)
+    if v != 0 { Driver.destroy_shader(g.device, v, 0) }
+    if f != 0 { Driver.destroy_shader(g.device, f, 0) }
+    ok(made, "make a pipeline") catch {
+        e => {
+            Driver.destroy_layout(g.device, p.layout, 0)
+            fail e
+        }
+    }
+    p
+}
+
+priv fn Gpu.shader(mut g: Gpu, code: [u32], mut out: u64) -> i32 needs { Driver } {
+    let text_at = g.desk.put(words(code))
+    let info = Words.head(16)
+    info.p(code.len() * 4)
+    info.p(text_at)
+    let at = g.desk.put(info)
+    Driver.create_shader(g.device, at, 0, mut out)
+}
+
+priv fn Gpu.assemble(mut g: Gpu, mut p: Pipeline, pass: Pass, vertex: [u32], fragment: [u32], blend: Blend, mut v: u64, mut f: u64) -> i32 needs { Driver } {
+    let made = g.shader(vertex, mut v)
+    if made < 0 { return made }
+    made = g.shader(fragment, mut f)
+    if made < 0 { return made }
+    let name_at = g.desk.put(words([0x6e69_616d, 0]))
+    let stages = Words {}
+    for (stage, module) in [(1u32, v), (16u32, f)] {
+        stages.u(18)
+        stages.p(0)
+        stages.u(0)
+        stages.u(stage)
+        stages.p(module)
+        stages.p(name_at)
+        stages.p(0)
+    }
+    let stages_at = g.desk.put(stages)
+    let from_at = g.desk.put(words([0, 8, 0, 1, 8, 0]))
+    let fields_at = g.desk.put(words([0, 0, 103, 0, 1, 1, 103, 0]))
+    let input = Words.head(19)
+    input.u(2)
+    input.p(from_at)
+    input.u(2)
+    input.p(fields_at)
+    let input_at = g.desk.put(input)
+    let shape = Words.head(20)
+    shape.u(3)
+    shape.u(0)
+    let shape_at = g.desk.put(shape)
+    let port = Words.head(22)
+    port.u(1)
+    port.p(0)
+    port.u(1)
+    port.p(0)
+    let port_at = g.desk.put(port)
+    let raster = Words.head(23)
+    for x in [0u32, 0, 0, 0, 1, 0, 0, 0, 0] { raster.u(x) }
+    raster.f(1.0)
+    let raster_at = g.desk.put(raster)
+    let samples = Words.head(24)
+    samples.u(pass.samples)
+    samples.u(0)
+    samples.f(0.0)
+    samples.p(0)
+    samples.u(0)
+    samples.u(0)
+    let samples_at = g.desk.put(samples)
+    // source and target share of the color, then of alpha
+    let mix: [u32; 4] = match blend {
+        .Over => [1, 7, 1, 7]
+        .Add => [1, 1, 0, 1]
+        .Multiply => [4, 7, 0, 1]
+        .Cover => [1, 3, 1, 3]
+    }
+    let mix_at = g.desk.put(words([1, mix[0], mix[1], 0, mix[2], mix[3], 0, 15]))
+    let blending = Words.head(26)
+    blending.u(0)
+    blending.u(0)
+    blending.u(1)
+    blending.p(mix_at)
+    for _ in 0..4u32 { blending.f(0.0) }
+    let blending_at = g.desk.put(blending)
+    let later_at = g.desk.put(words([0, 1]))
+    let later = Words.head(27)
+    later.u(2)
+    later.p(later_at)
+    let dynamic_at = g.desk.put(later)
+    let info = Words.head(28)
+    info.u(2)
+    for at in [stages_at, input_at, shape_at, 0, port_at, raster_at, samples_at, 0, blending_at, dynamic_at] { info.p(at) }
+    info.p(p.layout)
+    info.p(pass.handle)
+    info.u(0)
+    info.p(0)
+    info.u(0xffff_ffff)
+    let at = g.desk.put(info)
+    Driver.create_pipeline(g.device, 0, 1, at, 0, mut p.handle)
+}
+
+pub fn Gpu.free_pipeline(g: Gpu, move p: Pipeline) needs { Driver } {
+    Driver.destroy_pipeline(g.device, p.handle, 0)
+    Driver.destroy_layout(g.device, p.layout, 0)
+}
+
+/// Clears `t` to a color and starts drawing on it.
+pub fn Gpu.begin(mut g: Gpu, pass: Pass, t: Target, color: [f32; 4]) needs { Driver } {
+    let clear = Words {}
+    for _ in 0..2u32 { for c in color { clear.f(c) } }
+    let clear_at = g.desk.put(clear)
+    let info = Words.bare(43)
+    info.p(pass.handle)
+    info.p(t.handle)
+    info.u(0)
+    info.u(0)
+    info.u(t.w)
+    info.u(t.h)
+    info.u(if pass.resolves { 2 } else { 1 })
+    info.p(clear_at)
+    let at = g.desk.put(info)
+    Driver.begin_pass(g.cmd, at, 0)
+    Driver.set_viewport(g.cmd, 0, 1, [0.0, 0.0, t.w.to_f32(), t.h.to_f32(), 0.0, 1.0])
+    Driver.set_scissor(g.cmd, 0, 1, [0, 0, t.w, t.h])
+}
+
+pub fn Gpu.end(mut g: Gpu) needs { Driver } { Driver.end_pass(g.cmd) }
+
+/// The buffers the next meshes come from: positions, texture places and u32 indices.
+pub fn Gpu.meshes(mut g: Gpu, xy: Buffer, uv: Buffer, indices: Buffer) needs { Driver } {
+    Driver.bind_vertices(g.cmd, 0, 2, [xy.handle, uv.handle], [0, 0])
+    Driver.bind_indices(g.cmd, indices.handle, 0, 1)
+}
+
+pub fn Gpu.draw(mut g: Gpu, p: Pipeline, sets: [Bound], pushed: [f32], first: u32, count: u32, base: u32) needs { Driver } {
+    Driver.bind_pipeline(g.cmd, 0, p.handle)
+    for i in 0..sets.len() { Driver.bind_set(g.cmd, 0, p.layout, i.to_u32(), 1, [sets[i].set], 0, 0) }
+    Driver.push(g.cmd, p.layout, 17, 0, (pushed.len() * 4).to_u32(), pushed)
+    Driver.draw_indexed(g.cmd, count, 1, first, base.to_i32(), 0)
+}

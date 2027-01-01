@@ -1,0 +1,42 @@
+namespace live2d_load
+
+priv fn write(leave_out: str) needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    std.sys.Fs.make_dir_all("/model")?
+    for f in sample.files()? { if f.name != leave_out { std.sys.Fs.write("/model/${f.name}", f.bytes)? } }
+}
+
+test "a model folder opens with everything in it" {
+    provide { std.sys.MemFs } {
+        write("")?
+        let m = open("/model/sample.model3.json")?
+        assert m.textures.len() == 1 && m.textures[0].w == 128
+        assert m.actor.expression("Blush").is_some() && m.actor.motion("shake").is_some()
+        assert m.actor.idle == m.actor.motion("idle")
+        m.actor.update(0.1)
+        assert m.actor.rig.order.len() == 6
+    }
+}
+
+test "a missing file is named" {
+    for name in ["sample.moc3", "sample.png", "blush.exp3.json", "idle.motion3.json", "sample.physics3.json"] {
+        provide { std.sys.MemFs } {
+            write(name)?
+            match try open("/model/sample.model3.json") {
+                .Ok(_) => assert false
+                .Err(e) => assert e.text.contains(name)
+            }
+        }
+    }
+}
+
+test "files outside the folder are not read" {
+    for path in ["../secret.moc3", "/etc/secret.moc3", "C:/secret.moc3"] {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.write("/model.model3.json", std.bytes.of_str("{\"FileReferences\": {\"Moc\": \"$path\", \"Textures\": []}}"))?
+            match try open("/model.model3.json") {
+                .Ok(_) => assert false
+                .Err(e) => assert e.text.contains("inside the model's folder")
+            }
+        }
+    }
+}

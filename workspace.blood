@@ -1,0 +1,4 @@
+Workspace {
+    members: ["live2d", "live2d_load", "live2d_gpu", "vulkan", "spirv", "raster", "sample", "preview"]
+    toolchain: "0.0.28"
+}

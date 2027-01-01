@@ -1,0 +1,232 @@
+/// A module is built top to bottom: types and variables, then `main`, then `finish`.
+namespace spirv
+
+/// A type, value or variable in the module.
+@derive(Copy, Eq)
+pub struct Id { raw: u32 }
+
+@derive(Copy)
+pub enum Stage { Vertex, Fragment }
+
+pub enum Slot {
+    Input { location: u32 }
+    Output { location: u32 }
+    /// gl_Position
+    Position
+    /// gl_FragCoord
+    FragCoord
+}
+
+pub struct Module {
+    priv stage: Stage
+    priv next: u32
+    priv names: Vec<u32>
+    priv marks: Vec<u32>
+    priv types: Vec<u32>
+    priv body: Vec<u32>
+    /// Inputs and outputs, which the entry point lists.
+    priv ports: Vec<u32>
+    priv known: Vec<Known>
+    void: Id
+    float: Id
+    int: Id
+    vec2: Id
+    vec3: Id
+    vec4: Id
+}
+
+/// Types and constants must not be written twice.
+struct Known { op: u32, a: u32, b: u32, id: Id }
+
+const IN: u32 = 1
+const OUT: u32 = 3
+const UNIFORM: u32 = 0
+const PUSH: u32 = 9
+
+priv fn emit(mut out: Vec<u32>, op: u32, words: [u32]) {
+    out.push(((words.len() + 1).to_u32() << 16) | op)
+    for w in words { out.push(w) }
+}
+
+fn Module.fresh(mut m: Module) -> Id {
+    let id = Id { raw: m.next }
+    m.next += 1
+    id
+}
+
+fn Module.once(mut m: Module, op: u32, a: u32, b: u32, count: u64) -> Id {
+    for k in m.known { if k.op == op && k.a == a && k.b == b { return k.id } }
+    let id = m.fresh()
+    if op == 43 {
+        emit(mut m.types, op, [a, id.raw, b])
+    } else {
+        let words: [u32; 3] = [id.raw, a, b]
+        emit(mut m.types, op, words[0..count + 1])
+    }
+    m.known.push(Known { op, a, b, id })
+    id
+}
+
+pub fn Module.new(stage: Stage) -> Module {
+    let none = Id { raw: 0 }
+    let m = Module {
+        stage, next: 1, names: [], marks: [], types: [], body: [], ports: [], known: []
+        void: none, float: none, int: none, vec2: none, vec3: none, vec4: none
+    }
+    m.void = m.once(19, 0, 0, 0)
+    m.float = m.once(22, 32, 0, 1)
+    m.int = m.once(21, 32, 1, 2)
+    m.vec2 = m.once(23, m.float.raw, 2, 2)
+    m.vec3 = m.once(23, m.float.raw, 3, 2)
+    m.vec4 = m.once(23, m.float.raw, 4, 2)
+    m
+}
+
+pub fn Module.const_f32(mut m: Module, v: f32) -> Id {
+    let t = m.float.raw
+    m.once(43, t, std.f32.to_bits(v), 2)
+}
+
+fn Module.const_i32(mut m: Module, v: u32) -> Id {
+    let t = m.int.raw
+    m.once(43, t, v, 2)
+}
+
+fn Module.pointer(mut m: Module, storage: u32, to: Id) -> Id { m.once(32, storage, to.raw, 2) }
+
+fn Module.variable(mut m: Module, storage: u32, ty: Id) -> Id {
+    let p = m.pointer(storage, ty)
+    let id = m.fresh()
+    emit(mut m.types, 59, [p.raw, id.raw, storage])
+    id
+}
+
+/// A stage input or output of type `ty`.
+pub fn Module.port(mut m: Module, slot: Slot, ty: Id) -> Id {
+    let storage = match slot { .Output { .. } => OUT, .Position => OUT, _ => IN }
+    let id = m.variable(storage, ty)
+    m.ports.push(id.raw)
+    match slot {
+        .Input { location } => emit(mut m.marks, 71, [id.raw, 30, location])
+        .Output { location } => emit(mut m.marks, 71, [id.raw, 30, location])
+        .Position => emit(mut m.marks, 71, [id.raw, 11, 0])
+        .FragCoord => emit(mut m.marks, 71, [id.raw, 11, 15])
+    }
+    id
+}
+
+/// A 2D texture with its sampler.
+pub fn Module.texture(mut m: Module, set: u32, binding: u32) -> Id {
+    let id = m.variable(UNIFORM, m.sampled())
+    emit(mut m.marks, 71, [id.raw, 34, set])
+    emit(mut m.marks, 71, [id.raw, 33, binding])
+    id
+}
+
+fn Module.sampled(mut m: Module) -> Id {
+    for k in m.known { if k.op == 25 { return k.id } }
+    let image = m.fresh()
+    // 2D, float samples, no depth, not arrayed, single-sampled, used with a sampler, format left open
+    emit(mut m.types, 25, [image.raw, m.float.raw, 1, 0, 0, 0, 1, 0])
+    let both = m.fresh()
+    emit(mut m.types, 27, [both.raw, image.raw])
+    m.known.push(Known { op: 25, a: 0, b: 0, id: both })
+    both
+}
+
+/// `count` vec4 push constants, read with `pushed`. At most one per module.
+pub fn Module.push_constants(mut m: Module, count: u32) -> Id {
+    let members: Vec<u32> = []
+    let block = m.fresh()
+    members.push(block.raw)
+    for i in 0..count {
+        members.push(m.vec4.raw)
+        emit(mut m.marks, 72, [block.raw, i, 35, i * 16])
+    }
+    emit(mut m.types, 30, members)
+    emit(mut m.marks, 71, [block.raw, 2])
+    m.variable(PUSH, block)
+}
+
+/// Starts `main`. Declare everything above before calling it.
+pub fn Module.begin(mut m: Module) {
+    let sig = m.once(33, m.void.raw, 0, 1)
+    let main = m.fresh()
+    m.names = [main.raw]
+    emit(mut m.body, 54, [m.void.raw, main.raw, 0, sig.raw])
+    let label = m.fresh()
+    emit(mut m.body, 248, [label.raw])
+}
+
+fn Module.value(mut m: Module, op: u32, ty: Id, args: [u32]) -> Id {
+    let id = m.fresh()
+    let words: Vec<u32> = [ty.raw, id.raw]
+    for a in args { words.push(a) }
+    emit(mut m.body, op, words)
+    id
+}
+
+pub fn Module.load(mut m: Module, ty: Id, from: Id) -> Id { m.value(61, ty, [from.raw]) }
+
+pub fn Module.store(mut m: Module, to: Id, value: Id) { emit(mut m.body, 62, [to.raw, value.raw]) }
+
+/// Vector `index` of the push constants.
+pub fn Module.pushed(mut m: Module, block: Id, index: u32) -> Id {
+    let ty = m.vec4
+    let p = m.pointer(PUSH, ty)
+    let i = m.const_i32(index)
+    let at = m.value(65, p, [block.raw, i.raw])
+    m.load(ty, at)
+}
+
+pub fn Module.sample(mut m: Module, texture: Id, at: Id) -> Id {
+    let t = m.sampled()
+    let ty = m.vec4
+    let s = m.load(t, texture)
+    m.value(87, ty, [s.raw, at.raw])
+}
+
+/// One number out of a vector.
+pub fn Module.part(mut m: Module, v: Id, index: u32) -> Id {
+    let ty = m.float
+    m.value(81, ty, [v.raw, index])
+}
+
+/// Some numbers of a vector, as the vector type `ty`.
+pub fn Module.pick(mut m: Module, ty: Id, v: Id, parts: [u32]) -> Id {
+    let words: Vec<u32> = [v.raw, v.raw]
+    for p in parts { words.push(p) }
+    m.value(79, ty, words)
+}
+
+/// A vector from numbers and shorter vectors.
+pub fn Module.join(mut m: Module, ty: Id, parts: [Id]) -> Id {
+    let words: Vec<u32> = [p.raw for p in parts]
+    m.value(80, ty, words)
+}
+
+pub fn Module.add(mut m: Module, ty: Id, a: Id, b: Id) -> Id { m.value(129, ty, [a.raw, b.raw]) }
+
+pub fn Module.sub(mut m: Module, ty: Id, a: Id, b: Id) -> Id { m.value(131, ty, [a.raw, b.raw]) }
+
+pub fn Module.mul(mut m: Module, ty: Id, a: Id, b: Id) -> Id { m.value(133, ty, [a.raw, b.raw]) }
+
+/// A vector times a number.
+pub fn Module.scale(mut m: Module, ty: Id, v: Id, by: Id) -> Id { m.value(142, ty, [v.raw, by.raw]) }
+
+/// Ends `main` and returns the module's words. The entry point is "main".
+pub fn Module.finish(mut m: Module) -> Vec<u32> {
+    emit(mut m.body, 253, [])
+    emit(mut m.body, 56, [])
+    let out: Vec<u32> = [0x0723_0203, 0x0001_0000, 0, m.next, 0]
+    emit(mut out, 17, [1])
+    emit(mut out, 14, [0, 1])
+    let entry: Vec<u32> = [match m.stage { .Vertex => 0, .Fragment => 4 }, m.names[0], 0x6e69_616d, 0]
+    for p in m.ports { entry.push(p) }
+    emit(mut out, 15, entry)
+    if m.stage is .Fragment { emit(mut out, 16, [m.names[0], 7]) }
+    for w in m.marks { out.push(w) }
+    for w in m.types { out.push(w) }
+    for w in m.body { out.push(w) }
+    out
+}

@@ -1,0 +1,568 @@
+/// The moc3 file: a table of sections, each one column of one kind of object.
+namespace live2d
+
+/// "No reference" in an index column.
+pub const NONE: u32 = 0xffff_ffff
+
+pub enum Error {
+    NotMoc3
+    Unsupported { version: u32 }
+    Truncated { section: u64 }
+    BadReference { what: str, index: u64 }
+    BadValue { what: str, index: u64 }
+}
+
+pub fn explain(e: Error) -> str {
+    match e {
+        .NotMoc3 => "not a moc3 file"
+        .Unsupported { version } => "moc3 version $version is not supported"
+        .Truncated { section } => "the file ends inside section $section"
+        .BadReference { what, index } => "$what $index points outside the file"
+        .BadValue { what, index } => "$what $index has an impossible value"
+    }
+}
+
+/// The rows of another table that belong to one row here.
+pub struct Span { start: Vec<u32>, count: Vec<u32> }
+
+/// Weighted keyforms on top of the regular ones (blend shapes).
+pub struct Blends { owner: Vec<u32>, maps: Span }
+
+pub struct Moc {
+    version: u32
+    /// Canvas pixels per model unit, the origin and the size, all in canvas pixels.
+    pixels_per_unit: f32
+    origin_x: f32
+    origin_y: f32
+    width: f32
+    height: f32
+
+    part_id: Vec<str>
+    part_keys: Vec<u32>
+    part_forms: Span
+    part_shows_meshes: Vec<u32>
+    part_shows_deformers: Vec<u32>
+    part_parent: Vec<u32>
+
+    deformer_id: Vec<str>
+    deformer_keys: Vec<u32>
+    deformer_visible: Vec<u32>
+    deformer_part: Vec<u32>
+    deformer_parent: Vec<u32>
+    /// 0 is a warp grid, 1 a rotation.
+    deformer_kind: Vec<u32>
+    deformer_typed: Vec<u32>
+
+    warp_forms: Span
+    warp_vertices: Vec<u32>
+    warp_rows: Vec<u32>
+    warp_columns: Vec<u32>
+    warp_bilinear: Vec<u32>
+    warp_colors: Vec<u32>
+
+    rotation_forms: Span
+    rotation_angle: Vec<f32>
+    rotation_colors: Vec<u32>
+
+    mesh_id: Vec<str>
+    mesh_keys: Vec<u32>
+    mesh_forms: Span
+    mesh_visible: Vec<u32>
+    mesh_part: Vec<u32>
+    mesh_deformer: Vec<u32>
+    mesh_texture: Vec<u32>
+    mesh_flags: Vec<u32>
+    mesh_vertices: Vec<u32>
+    mesh_uv: Vec<u32>
+    mesh_indices: Span
+    mesh_clips: Span
+    mesh_colors: Vec<u32>
+
+    param_id: Vec<str>
+    param_max: Vec<f32>
+    param_min: Vec<f32>
+    param_default: Vec<f32>
+    param_maps: Span
+    param_blend_maps: Span
+
+    part_form_depth: Vec<f32>
+
+    warp_form_opacity: Vec<f32>
+    warp_form_start: Vec<u32>
+
+    rotation_form_opacity: Vec<f32>
+    rotation_form_angle: Vec<f32>
+    rotation_form_x: Vec<f32>
+    rotation_form_y: Vec<f32>
+    rotation_form_scale: Vec<f32>
+    rotation_form_flip_x: Vec<u32>
+    rotation_form_flip_y: Vec<u32>
+
+    mesh_form_opacity: Vec<f32>
+    mesh_form_depth: Vec<f32>
+    mesh_form_start: Vec<u32>
+
+    /// Colors per form: 6 floats (multiply rgb, screen rgb) at the index each form names.
+    warp_form_multiply: Vec<u32>
+    warp_form_screen: Vec<u32>
+    rotation_form_multiply: Vec<u32>
+    rotation_form_screen: Vec<u32>
+    mesh_form_multiply: Vec<u32>
+    mesh_form_screen: Vec<u32>
+    multiply: Vec<f32>
+    screen: Vec<f32>
+
+    /// x and y alternating; starts count floats.
+    coords: Vec<f32>
+    key_map: Vec<u32>
+    key_sets: Span
+    map_keys: Span
+    keypoints: Vec<f32>
+    uvs: Vec<f32>
+    indices: Vec<u32>
+    clip_mesh: Vec<u32>
+
+    group_items: Span
+    item_kind: Vec<u32>
+    item_child: Vec<u32>
+    item_group: Vec<u32>
+
+    glue_keys: Vec<u32>
+    glue_forms: Span
+    glue_a: Vec<u32>
+    glue_b: Vec<u32>
+    glue_coords: Span
+    glue_weight: Vec<f32>
+    glue_vertex: Vec<u32>
+    glue_form_strength: Vec<f32>
+
+    blend_keys: Span
+    blend_neutral: Vec<u32>
+    blend_map: Vec<u32>
+    blend_forms: Span
+    blend_limits: Span
+    warp_blends: Blends
+    mesh_blends: Blends
+    part_blends: Blends
+    rotation_blends: Blends
+    glue_blends: Blends
+    limit_ref: Vec<u32>
+    limit_param: Vec<u32>
+    limit_points: Span
+    limit_value: Vec<f32>
+    limit_weight: Vec<f32>
+}
+
+priv fn section(b: [u8], at: u64, n: u64, size: u64) -> u64 fails { Error } {
+    let head = 64 + at * 4
+    if head + 4 > b.len() { fail .Truncated { section: at } }
+    let start = std.bytes.load_u32_le(b, head).to_u64()
+    if n > b.len() || start > b.len() || n * size > b.len() - start { fail .Truncated { section: at } }
+    start
+}
+
+priv fn ints(b: [u8], at: u64, n: u64) -> Vec<u32> fails { Error } {
+    let start = section(b, at, n, 4)?
+    let out: Vec<u32> = Vec.with_capacity<u32>(n)
+    for i in 0..n { out.push(std.bytes.load_u32_le(b, start + i * 4)) }
+    out
+}
+
+priv fn shorts(b: [u8], at: u64, n: u64) -> Vec<u32> fails { Error } {
+    let start = section(b, at, n, 2)?
+    let out: Vec<u32> = Vec.with_capacity<u32>(n)
+    for i in 0..n { out.push(std.bytes.load_u16_le(b, start + i * 2).to_u32()) }
+    out
+}
+
+priv fn bytes(b: [u8], at: u64, n: u64) -> Vec<u32> fails { Error } {
+    let start = section(b, at, n, 1)?
+    let out: Vec<u32> = Vec.with_capacity<u32>(n)
+    for i in 0..n { out.push(b[start + i].to_u32()) }
+    out
+}
+
+priv fn floats(b: [u8], at: u64, n: u64) -> Vec<f32> fails { Error } {
+    let start = section(b, at, n, 4)?
+    let out: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0..n { out.push(std.f32.from_bits(std.bytes.load_u32_le(b, start + i * 4))) }
+    out
+}
+
+/// 64-byte names padded with zeros.
+priv fn names(b: [u8], at: u64, n: u64) -> Vec<str> fails { Error } {
+    let start = section(b, at, n, 64)?
+    let out: Vec<str> = []
+    for i in 0..n {
+        let from = start + i * 64
+        let end = from
+        while end < from + 64 && b[end] != 0 { end += 1 }
+        let name = std.text.from_utf8_slice(b[from..end]) catch { std.Malformed { .. } => fail .BadValue { what: "id", index: i } }
+        out.push(move name)
+    }
+    out
+}
+
+priv fn span(b: [u8], at: u64, n: u64) -> Span fails { Error } {
+    Span { start: ints(b, at, n)?, count: ints(b, at + 1, n)? }
+}
+
+priv fn blends(b: [u8], at: u64, n: u64) -> Blends fails { Error } {
+    Blends { owner: ints(b, at, n)?, maps: span(b, at + 1, n)? }
+}
+
+priv fn no_blends() -> Blends { Blends { owner: [], maps: Span { start: [], count: [] } } }
+
+/// Three color columns interleaved.
+priv fn colors(b: [u8], at: u64, n: u64) -> Vec<f32> fails { Error } {
+    let r = floats(b, at, n)?
+    let g = floats(b, at + 1, n)?
+    let bl = floats(b, at + 2, n)?
+    let out: Vec<f32> = Vec.with_capacity<f32>(n * 3)
+    for i in 0..n {
+        out.push(r[i])
+        out.push(g[i])
+        out.push(bl[i])
+    }
+    out
+}
+
+/// Before 5.0 an object names its first color, and its forms take the ones after it in order.
+priv fn form_colors(forms: Span, first: Vec<u32>, n: u64) -> Vec<u32> fails { Error } {
+    let out = Vec.filled(n, 0u32)
+    for i in 0..first.len() {
+        let from = forms.start[i].to_u64()
+        for j in 0..forms.count[i].to_u64() {
+            if from + j >= n { fail .BadReference { what: "form", index: i } }
+            out[from + j] = first[i] + j.to_u32()
+        }
+    }
+    out
+}
+
+priv fn check(what: str, refs: Vec<u32>, limit: u64, optional: bool) fails { Error } {
+    for i in 0..refs.len() {
+        let r = refs[i]
+        if optional && r == NONE { continue }
+        if r.to_u64() >= limit { fail .BadReference { what: what.clone(), index: i } }
+    }
+}
+
+priv fn check_span(what: str, s: Span, limit: u64) fails { Error } {
+    for i in 0..s.start.len() {
+        let n = s.count[i].to_u64()
+        if n > 0 && s.start[i].to_u64() + n > limit { fail .BadReference { what: what.clone(), index: i } }
+    }
+}
+
+/// A parent chain that never ends would hang the rig.
+priv fn check_tree(what: str, parent: Vec<u32>) fails { Error } {
+    for i in 0..parent.len() {
+        let at = parent[i]
+        let steps: u64 = 0
+        while at != NONE {
+            steps += 1
+            if steps > parent.len() { fail .BadReference { what: what.clone(), index: i } }
+            at = parent[at.to_u64()]
+        }
+    }
+}
+
+pub fn Moc.parse(b: [u8]) -> Moc fails { Error } {
+    if b.len() < 64 || b[0] != 77 || b[1] != 79 || b[2] != 67 || b[3] != 51 { fail .NotMoc3 }
+    let version = b[4].to_u32()
+    // 6 (Cubism 5.3) adds offscreen parts and new blend modes, not supported here
+    if version < 1 || version > 5 || b[5] != 0 { fail .Unsupported { version } }
+
+    let classes: u64 = if version >= 5 { 35 } else if version >= 4 { 32 } else { 23 }
+    let c: Vec<u64> = [n.to_u64() for n in ints(b, 0, classes)?]
+    // every row takes at least a byte, so a larger count is damage and not worth the memory
+    for n in c { if n > b.len() { fail .Truncated { section: 0 } } }
+    let canvas = floats(b, 1, 5)?
+    let (parts, deformers, warps, rotations) = (c[0], c[1], c[2], c[3])
+    let (meshes, params, warp_forms, rotation_forms, mesh_forms) = (c[4], c[5], c[7], c[8], c[9])
+    let colored = version >= 4
+    let v5 = version >= 5
+
+    let warp_span = span(b, 20, warps)?
+    let rotation_span = span(b, 26, rotations)?
+    let mesh_span = span(b, 35, meshes)?
+    let warp_colors = if colored { ints(b, 105, warps)? } else { Vec.filled(warps, 0u32) }
+    let rotation_colors = if colored { ints(b, 106, rotations)? } else { Vec.filled(rotations, 0u32) }
+    let mesh_colors = if colored { ints(b, 107, meshes)? } else { Vec.filled(meshes, 0u32) }
+    let plain_warp = if v5 || !colored { Vec.filled(warp_forms, 0u32) } else { form_colors(warp_span, warp_colors, warp_forms)? }
+    let plain_rotation = if v5 || !colored { Vec.filled(rotation_forms, 0u32) } else { form_colors(rotation_span, rotation_colors, rotation_forms)? }
+    let plain_mesh = if v5 || !colored { Vec.filled(mesh_forms, 0u32) } else { form_colors(mesh_span, mesh_colors, mesh_forms)? }
+    let limits: u64 = if colored { c[30] } else { 0 }
+    let points: u64 = if colored { c[31] } else { 0 }
+    let blend_maps: u64 = if colored { c[25] } else { 0 }
+    let blend_forms: u64 = if colored { c[26] } else { 0 }
+
+    let m = Moc {
+        version
+        pixels_per_unit: canvas[0], origin_x: canvas[1], origin_y: canvas[2], width: canvas[3], height: canvas[4]
+        part_id: names(b, 3, parts)?
+        part_keys: ints(b, 4, parts)?
+        part_forms: span(b, 5, parts)?
+        part_shows_meshes: ints(b, 7, parts)?
+        part_shows_deformers: ints(b, 8, parts)?
+        part_parent: ints(b, 9, parts)?
+        deformer_id: names(b, 11, deformers)?
+        deformer_keys: ints(b, 12, deformers)?
+        deformer_visible: ints(b, 14, deformers)?
+        deformer_part: ints(b, 15, deformers)?
+        deformer_parent: ints(b, 16, deformers)?
+        deformer_kind: ints(b, 17, deformers)?
+        deformer_typed: ints(b, 18, deformers)?
+        warp_forms: move warp_span
+        warp_vertices: ints(b, 22, warps)?
+        warp_rows: ints(b, 23, warps)?
+        warp_columns: ints(b, 24, warps)?
+        warp_bilinear: if version >= 2 { ints(b, 101, warps)? } else { Vec.filled(warps, 0u32) }
+        warp_colors: move warp_colors
+        rotation_forms: move rotation_span
+        rotation_angle: floats(b, 28, rotations)?
+        rotation_colors: move rotation_colors
+        mesh_id: names(b, 33, meshes)?
+        mesh_keys: ints(b, 34, meshes)?
+        mesh_forms: move mesh_span
+        mesh_visible: ints(b, 38, meshes)?
+        mesh_part: ints(b, 39, meshes)?
+        mesh_deformer: ints(b, 40, meshes)?
+        mesh_texture: ints(b, 41, meshes)?
+        mesh_flags: bytes(b, 42, meshes)?
+        mesh_vertices: ints(b, 43, meshes)?
+        mesh_uv: ints(b, 44, meshes)?
+        mesh_indices: span(b, 45, meshes)?
+        mesh_clips: span(b, 47, meshes)?
+        mesh_colors: move mesh_colors
+        param_id: names(b, 50, params)?
+        param_max: floats(b, 51, params)?
+        param_min: floats(b, 52, params)?
+        param_default: floats(b, 53, params)?
+        param_maps: span(b, 56, params)?
+        param_blend_maps: if colored { span(b, 115, params)? } else { Span { start: Vec.filled(params, 0u32), count: Vec.filled(params, 0u32) } }
+        part_form_depth: floats(b, 58, c[6])?
+        warp_form_opacity: floats(b, 59, warp_forms)?
+        warp_form_start: ints(b, 60, warp_forms)?
+        rotation_form_opacity: floats(b, 61, rotation_forms)?
+        rotation_form_angle: floats(b, 62, rotation_forms)?
+        rotation_form_x: floats(b, 63, rotation_forms)?
+        rotation_form_y: floats(b, 64, rotation_forms)?
+        rotation_form_scale: floats(b, 65, rotation_forms)?
+        rotation_form_flip_x: ints(b, 66, rotation_forms)?
+        rotation_form_flip_y: ints(b, 67, rotation_forms)?
+        mesh_form_opacity: floats(b, 68, mesh_forms)?
+        mesh_form_depth: floats(b, 69, mesh_forms)?
+        mesh_form_start: ints(b, 70, mesh_forms)?
+        warp_form_multiply: if v5 { ints(b, 137, warp_forms)? } else { plain_warp.clone() }
+        warp_form_screen: if v5 { ints(b, 138, warp_forms)? } else { move plain_warp }
+        rotation_form_multiply: if v5 { ints(b, 139, rotation_forms)? } else { plain_rotation.clone() }
+        rotation_form_screen: if v5 { ints(b, 140, rotation_forms)? } else { move plain_rotation }
+        mesh_form_multiply: if v5 { ints(b, 141, mesh_forms)? } else { plain_mesh.clone() }
+        mesh_form_screen: if v5 { ints(b, 142, mesh_forms)? } else { move plain_mesh }
+        multiply: if colored { colors(b, 108, c[23])? } else { [1.0, 1.0, 1.0] }
+        screen: if colored { colors(b, 111, c[24])? } else { [0.0, 0.0, 0.0] }
+        coords: floats(b, 71, c[10])?
+        key_map: ints(b, 72, c[11])?
+        key_sets: span(b, 73, c[12])?
+        map_keys: span(b, 75, c[13])?
+        keypoints: floats(b, 77, c[14])?
+        uvs: floats(b, 78, c[15])?
+        indices: shorts(b, 79, c[16])?
+        clip_mesh: ints(b, 80, c[17])?
+        group_items: span(b, 81, c[18])?
+        item_kind: ints(b, 86, c[19])?
+        item_child: ints(b, 87, c[19])?
+        item_group: ints(b, 88, c[19])?
+        glue_keys: ints(b, 91, c[20])?
+        glue_forms: span(b, 92, c[20])?
+        glue_a: ints(b, 94, c[20])?
+        glue_b: ints(b, 95, c[20])?
+        glue_coords: span(b, 96, c[20])?
+        glue_weight: floats(b, 98, c[21])?
+        glue_vertex: shorts(b, 99, c[21])?
+        glue_form_strength: floats(b, 100, c[22])?
+        blend_keys: if colored { span(b, 117, blend_maps)? } else { Span { start: [], count: [] } }
+        blend_neutral: if colored { ints(b, 119, blend_maps)? } else { [] }
+        blend_map: if colored { ints(b, 120, blend_forms)? } else { [] }
+        blend_forms: if colored { span(b, 121, blend_forms)? } else { Span { start: [], count: [] } }
+        blend_limits: if colored { span(b, 123, blend_forms)? } else { Span { start: [], count: [] } }
+        warp_blends: if colored { blends(b, 125, c[27])? } else { no_blends() }
+        mesh_blends: if colored { blends(b, 128, c[28])? } else { no_blends() }
+        part_blends: if v5 { blends(b, 143, c[32])? } else { no_blends() }
+        rotation_blends: if v5 { blends(b, 146, c[33])? } else { no_blends() }
+        glue_blends: if v5 { blends(b, 149, c[34])? } else { no_blends() }
+        limit_ref: if colored { ints(b, 131, c[29])? } else { [] }
+        limit_param: if colored { ints(b, 132, limits)? } else { [] }
+        limit_points: if colored { span(b, 133, limits)? } else { Span { start: [], count: [] } }
+        limit_value: if colored { floats(b, 135, points)? } else { [] }
+        limit_weight: if colored { floats(b, 136, points)? } else { [] }
+    }
+    m.validate()?
+    m
+}
+
+/// Every reference stays inside its table, so the rig never has to look again.
+priv fn Moc.validate(m: Moc) fails { Error } {
+    let sets = m.key_sets.start.len()
+    let parts = m.part_id.len()
+    let deformers = m.deformer_id.len()
+    let meshes = m.mesh_id.len()
+    if !(m.pixels_per_unit > 0.0) { fail .BadValue { what: "pixels per unit", index: 0 } }
+    check("part keys", m.part_keys, sets, false)?
+    check_span("part forms", m.part_forms, m.part_form_depth.len())?
+    check("part parent", m.part_parent, parts, true)?
+    check_tree("part parent", m.part_parent)?
+    check("deformer keys", m.deformer_keys, sets, false)?
+    check("deformer part", m.deformer_part, parts, true)?
+    check("deformer parent", m.deformer_parent, deformers, true)?
+    check_tree("deformer parent", m.deformer_parent)?
+    for i in 0..deformers {
+        let limit = match m.deformer_kind[i] { 0 => m.warp_rows.len(), 1 => m.rotation_angle.len(), _ => 0 }
+        if m.deformer_typed[i].to_u64() >= limit { fail .BadReference { what: "deformer kind", index: i } }
+    }
+    check_span("warp forms", m.warp_forms, m.warp_form_start.len())?
+    for i in 0..m.warp_rows.len() {
+        let (r, k) = (m.warp_rows[i].to_u64(), m.warp_columns[i].to_u64())
+        let n = m.warp_vertices[i].to_u64()
+        if r == 0 || k == 0 || r > 4096 || k > 4096 || (r + 1) * (k + 1) != n { fail .BadValue { what: "warp size", index: i } }
+        check_coords(m, m.warp_forms, m.warp_form_start, i, n)?
+    }
+    check_span("rotation forms", m.rotation_forms, m.rotation_form_angle.len())?
+    check("mesh keys", m.mesh_keys, sets, false)?
+    check("mesh part", m.mesh_part, parts, true)?
+    check("mesh deformer", m.mesh_deformer, deformers, true)?
+    check_span("mesh forms", m.mesh_forms, m.mesh_form_start.len())?
+    check_span("mesh indices", m.mesh_indices, m.indices.len())?
+    check_span("mesh clips", m.mesh_clips, m.clip_mesh.len())?
+    check("clip", m.clip_mesh, meshes, true)?
+    for i in 0..meshes {
+        let n = m.mesh_vertices[i].to_u64()
+        if m.mesh_uv[i].to_u64() + n * 2 > m.uvs.len() { fail .BadReference { what: "mesh uv", index: i } }
+        check_coords(m, m.mesh_forms, m.mesh_form_start, i, n)?
+        let from = m.mesh_indices.start[i].to_u64()
+        for j in from..from + m.mesh_indices.count[i].to_u64() {
+            if m.indices[j].to_u64() >= n { fail .BadReference { what: "mesh index", index: i } }
+        }
+    }
+    check_span("parameter maps", m.param_maps, m.map_keys.start.len())?
+    check_span("parameter blend maps", m.param_blend_maps, m.blend_keys.start.len())?
+    for i in 0..m.param_id.len() {
+        if !(m.param_min[i] <= m.param_max[i]) { fail .BadValue { what: "parameter range", index: i } }
+    }
+    check("key map", m.key_map, m.map_keys.start.len(), false)?
+    check_span("key set", m.key_sets, m.key_map.len())?
+    check_span("keypoints", m.map_keys, m.keypoints.len())?
+    let multiply = m.multiply.len() / 3
+    let screen = m.screen.len() / 3
+    check("warp color", m.warp_form_multiply, multiply, false)?
+    check("warp color", m.warp_form_screen, screen, false)?
+    check("rotation color", m.rotation_form_multiply, multiply, false)?
+    check("rotation color", m.rotation_form_screen, screen, false)?
+    check("mesh color", m.mesh_form_multiply, multiply, false)?
+    check("mesh color", m.mesh_form_screen, screen, false)?
+    if m.group_items.start.len() == 0 { fail .BadReference { what: "draw group", index: 0 } }
+    check_span("draw group", m.group_items, m.item_kind.len())?
+    for i in 0..m.item_kind.len() {
+        let limit = if m.item_kind[i] == 0 { meshes } else { parts }
+        if m.item_child[i].to_u64() >= limit { fail .BadReference { what: "draw item", index: i } }
+    }
+    // each group hangs on one item and the first on none, so the walk ends
+    let held = Vec.filled(m.group_items.start.len(), false)
+    held[0] = true
+    for g in 0..held.len() {
+        let from = m.group_items.start[g].to_u64()
+        for i in from..from + m.group_items.count[g].to_u64() {
+            if m.item_kind[i] == 0 { continue }
+            let to = m.item_group[i].to_u64()
+            if to >= held.len() || held[to] { fail .BadReference { what: "draw item", index: i } }
+            held[to] = true
+        }
+    }
+    check("glue", m.glue_keys, sets, false)?
+    check("glue", m.glue_a, meshes, false)?
+    check("glue", m.glue_b, meshes, false)?
+    check_span("glue forms", m.glue_forms, m.glue_form_strength.len())?
+    check_span("glue coords", m.glue_coords, m.glue_weight.len())?
+    for i in 0..m.glue_a.len() {
+        let from = m.glue_coords.start[i].to_u64()
+        for j in 0..m.glue_coords.count[i].to_u64() {
+            let mesh = if j % 2 == 0 { m.glue_a[i] } else { m.glue_b[i] }
+            if m.glue_vertex[from + j] >= m.mesh_vertices[mesh.to_u64()] { fail .BadReference { what: "glue vertex", index: i } }
+        }
+    }
+    check_span("blend keys", m.blend_keys, m.keypoints.len())?
+    check("blend map", m.blend_map, m.blend_keys.start.len(), false)?
+    check_span("blend limits", m.blend_limits, m.limit_ref.len())?
+    check("limit", m.limit_ref, m.limit_param.len(), false)?
+    check("limit parameter", m.limit_param, m.param_id.len(), false)?
+    check_span("limit points", m.limit_points, m.limit_value.len())?
+    check_forms(m, "part keys", m.part_keys, m.part_forms)?
+    check_forms(m, "mesh keys", m.mesh_keys, m.mesh_forms)?
+    check_forms(m, "glue", m.glue_keys, m.glue_forms)?
+    for i in 0..deformers {
+        let t = m.deformer_typed[i].to_u64()
+        let n = if m.deformer_kind[i] == 0 { m.warp_forms.count[t] } else { m.rotation_forms.count[t] }
+        if form_count(m, m.deformer_keys[i]) > n.to_u64() { fail .BadReference { what: "deformer keys", index: i } }
+    }
+    check_blends(m, m.warp_blends, m.warp_rows.len(), m.warp_form_start.len())?
+    check_blends(m, m.mesh_blends, meshes, m.mesh_form_start.len())?
+    check_blend_coords(m, m.warp_blends, m.warp_form_start, m.warp_vertices)?
+    check_blend_coords(m, m.mesh_blends, m.mesh_form_start, m.mesh_vertices)?
+    check_blends(m, m.part_blends, parts, m.part_form_depth.len())?
+    check_blends(m, m.rotation_blends, m.rotation_angle.len(), m.rotation_form_angle.len())?
+    check_blends(m, m.glue_blends, m.glue_a.len(), m.glue_form_strength.len())?
+}
+
+priv fn check_coords(m: Moc, forms: Span, start: Vec<u32>, i: u64, vertices: u64) fails { Error } {
+    let from = forms.start[i].to_u64()
+    for f in from..from + forms.count[i].to_u64() {
+        if start[f].to_u64() + vertices * 2 > m.coords.len() { fail .BadReference { what: "form vertices", index: f } }
+    }
+}
+
+/// How many forms an object with this key set has: one for each combination of keypoints.
+priv fn form_count(m: Moc, set: u32) -> u64 {
+    let out: u64 = 1
+    let from = m.key_sets.start[set.to_u64()].to_u64()
+    for i in from..from + m.key_sets.count[set.to_u64()].to_u64() {
+        let n = m.map_keys.count[m.key_map[i].to_u64()].to_u64()
+        // a parameter without keypoints hides the object, which still has a form
+        if n == 0 { return 1 }
+        // more than any file holds, and no overflow
+        out = std.num.min(out * n, 0xffff_ffff)
+    }
+    out
+}
+
+priv fn check_forms(m: Moc, what: str, keys: Vec<u32>, forms: Span) fails { Error } {
+    for i in 0..keys.len() {
+        if form_count(m, keys[i]) > forms.count[i].to_u64() { fail .BadReference { what: what.clone(), index: i } }
+    }
+}
+
+priv fn check_blend_coords(m: Moc, b: Blends, start: Vec<u32>, vertices: Vec<u32>) fails { Error } {
+    for i in 0..b.owner.len() {
+        let size = vertices[b.owner[i].to_u64()].to_u64() * 2
+        let from = b.maps.start[i].to_u64()
+        for j in from..from + b.maps.count[i].to_u64() {
+            let first = m.blend_forms.start[j].to_u64()
+            for f in first..first + m.blend_forms.count[j].to_u64() {
+                if start[f].to_u64() + size > m.coords.len() { fail .BadReference { what: "blend vertices", index: f } }
+            }
+        }
+    }
+}
+
+priv fn check_blends(m: Moc, b: Blends, owners: u64, forms: u64) fails { Error } {
+    check("blend owner", b.owner, owners, false)?
+    check_span("blend maps", b.maps, m.blend_map.len())?
+    for i in 0..b.owner.len() {
+        let from = b.maps.start[i].to_u64()
+        for j in from..from + b.maps.count[i].to_u64() {
+            let n = m.blend_forms.count[j]
+            if m.blend_forms.start[j].to_u64() + n.to_u64() > forms || m.blend_keys.count[m.blend_map[j].to_u64()] > n { fail .BadReference { what: "blend forms", index: j } }
+        }
+    }
+}

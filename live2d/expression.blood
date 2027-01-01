@@ -1,0 +1,103 @@
+/// exp3.json: a face, as changes to some parameters.
+namespace live2d
+
+enum Mode { Add, Multiply, Overwrite }
+
+struct Change { param: u64, value: f32, mode: Mode }
+
+pub struct Expression { name: str, fade_in: f32, fade_out: f32, priv changes: Vec<Change> }
+
+pub fn Expression.parse(name: str, json: [u8], rig: Rig) -> Expression fails { FileError } {
+    let doc = std.json.Cursor.new(json)
+    let changes: Vec<Change> = []
+    let all = list(doc, "Parameters")?
+    while next(mut all)? is .Some(c) {
+        let param = match rig.param(string(c, "Id")?) { .Some(p) => p, .None => continue }
+        let blend = c.str_or("Blend", "Add") catch { _ => fail .BadJson }
+        let mode: Mode = if blend == "Overwrite" { .Overwrite } else if blend == "Multiply" { .Multiply } else { .Add }
+        changes.push(Change { param, value: number(c, "Value")?, mode })
+    }
+    Expression {
+        name: name.clone()
+        fade_in: number_or(doc, "FadeInTime", 0.5)?
+        fade_out: number_or(doc, "FadeOutTime", 0.5)?
+        changes: move changes
+    }
+}
+
+pub fn Expression.touches(e: Expression, param: u64) -> bool {
+    for c in e.changes { if c.param == param { return true } }
+    false
+}
+
+/// What the expression overwrites a parameter with.
+pub fn Expression.value(e: Expression, param: u64) -> Option<f32> {
+    for c in e.changes { if c.param == param && c.mode is .Overwrite { return .Some(c.value) } }
+    .None
+}
+
+/// Changes a value the expression overwrites; does nothing for other parameters.
+pub fn Expression.retouch(mut e: Expression, param: u64, value: f32) {
+    for i in 0..e.changes.len() { if e.changes[i].param == param && e.changes[i].mode is .Overwrite { e.changes[i].value = value } }
+}
+
+priv fn Change.apply(c: Change, weight: f32, mut values: [f32]) {
+    let v = values[c.param]
+    values[c.param] = match c.mode {
+        .Add => v + c.value * weight
+        .Multiply => v * (1.0 + (c.value - 1.0) * weight)
+        .Overwrite => v + (c.value - v) * weight
+    }
+}
+
+/// An expression on the face: `level` runs from 0 to 1 and back.
+@derive(Copy)
+struct Wear { expression: u64, level: f32 = 0.0, leaving: bool = false, held: f32 = 0.0 }
+
+/// The faces fading in and out, the newest last.
+pub struct Face { priv worn: Vec<Wear> = [] }
+
+/// Slow at both ends.
+fn ease(x: f32) -> f32 { x * x * (3.0 - 2.0 * x) }
+
+/// Changes to expression `to`, or back to the plain face.
+pub fn Face.wear(mut f: Face, to: Option<u64>) {
+    if to is .Some(e) {
+        if f.worn.len() > 0 {
+            let top = f.worn[f.worn.len() - 1]
+            if top.expression == e && !top.leaving { return }
+        }
+    }
+    for i in 0..f.worn.len() {
+        if f.worn[i].leaving { continue }
+        f.worn[i].leaving = true
+        f.worn[i].held = f.worn[i].level
+    }
+    if to is .Some(e) { f.worn.push(Wear { expression: e }) }
+}
+
+pub fn Face.apply(mut f: Face, all: Vec<Expression>, dt: f32, mut values: [f32]) {
+    for i in 0..f.worn.len() {
+        let w = f.worn[i]
+        let e = all[w.expression]
+        let step = dt / std.f32.max(if w.leaving { e.fade_out } else { e.fade_in }, 0.001)
+        f.worn[i].level = std.f32.clamp(if w.leaving { w.level - step } else { w.level + step }, 0.0, 1.0)
+    }
+    // a face that has gone stays under a newer one until that one is complete
+    let last = f.worn.len()
+    let settled = last == 0 || f.worn[last - 1].leaving || f.worn[last - 1].level >= 1.0
+    if settled { f.worn.retain { w => !w.leaving || w.level > 0.0 } }
+    for i in 0..f.worn.len() {
+        let w = f.worn[i]
+        for c in all[w.expression].changes {
+            let level = w.level
+            if w.leaving {
+                for j in i + 1..f.worn.len() {
+                    // what a newer face also sets goes straight there, not by way of the plain face
+                    if !f.worn[j].leaving && all[f.worn[j].expression].touches(c.param) { level = w.held }
+                }
+            }
+            c.apply(ease(level), mut values)
+        }
+    }
+}

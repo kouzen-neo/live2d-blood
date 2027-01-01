@@ -1,0 +1,309 @@
+/// A round face with an antenna. Each part shows one thing a model can do:
+/// the head turns with a grid, the antenna swings on a rotation, the eyes close, the mouth opens and smiles,
+/// and the cheeks redden only where the face is.
+namespace sample
+
+pub struct File { name: str, bytes: Vec<u8> }
+
+const TEXTURE: u64 = 128
+/// The canvas is one model unit wide, and the head this much of it, around the middle.
+const CANVAS: f32 = 512.0
+const SIZE: f32 = 320.0
+/// The face is cut into this many columns and rows, so it bends with the head.
+const CUTS: u32 = 6
+
+const ALL: u32 = 0xffff_ffff
+
+/// Where each part is in the texture: left, top, width and height in pixels, and its color.
+priv fn spots() -> Vec<([f32; 4], [f32; 3])> {
+    [
+        ([66.0, 66.0, 28.0, 60.0], [0.36, 0.42, 0.74])
+        ([2.0, 2.0, 60.0, 60.0], [0.98, 0.83, 0.55])
+        ([66.0, 2.0, 28.0, 28.0], [0.20, 0.17, 0.25])
+        ([66.0, 2.0, 28.0, 28.0], [0.20, 0.17, 0.25])
+        ([2.0, 66.0, 60.0, 28.0], [0.62, 0.22, 0.28])
+        ([98.0, 2.0, 28.0, 28.0], [1.0, 1.0, 1.0])
+    ]
+}
+
+/// Smooth ellipses on a clear ground.
+pub fn texture() -> image.Image {
+    let pixels = Vec.filled(TEXTURE * TEXTURE * 4, 0u8)
+    for (r, color) in spots() {
+        let (cx, cy) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0)
+        for y in r[1].to_u64()..(r[1] + r[3]).to_u64() {
+            for x in r[0].to_u64()..(r[0] + r[2]).to_u64() {
+                let (dx, dy) = ((x.to_f32() + 0.5 - cx) / (r[2] / 2.0), (y.to_f32() + 0.5 - cy) / (r[3] / 2.0))
+                let edge = (1.0 - std.f32.sqrt(dx * dx + dy * dy)) * std.f32.min(r[2], r[3]) / 2.0
+                let at = (y * TEXTURE + x) * 4
+                for c in 0..3u64 { pixels[at + c] = (color[c] * 255.0 + 0.5).to_u8() }
+                pixels[at + 3] = (std.f32.clamp(edge, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+            }
+        }
+    }
+    image.Image { w: TEXTURE.to_u32(), h: TEXTURE.to_u32(), pixels: move pixels }
+}
+
+/// The corners of a mesh of `cuts` by `cuts` cells over a rectangle, x and y alternating.
+priv fn corners(r: [f32; 4], cuts: u32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for y in 0..cuts + 1 {
+        for x in 0..cuts + 1 {
+            out.push(r[0] + r[2] * x.to_f32() / cuts.to_f32())
+            out.push(r[1] + r[3] * y.to_f32() / cuts.to_f32())
+        }
+    }
+    out
+}
+
+priv fn triangles(cuts: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for y in 0..cuts {
+        for x in 0..cuts {
+            let a = y * (cuts + 1) + x
+            let below = a + cuts + 1
+            for v in [a, a + 1, below, a + 1, below + 1, below] { out.push(v) }
+        }
+    }
+    out
+}
+
+/// The head's 3 by 3 grid, turned to one side: the middle moves more than the edges.
+priv fn head(turn: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for y in 0..3u32 {
+        for x in 0..3u32 {
+            let shift: f32 = if x == 1 { 44.0 } else { 14.0 }
+            out.push((SIZE * (x.to_f32() / 2.0 - 0.5) + turn * shift) / CANVAS)
+            out.push(SIZE * (y.to_f32() / 2.0 - 0.5) / CANVAS)
+        }
+    }
+    out
+}
+
+/// The moc3 file.
+pub fn moc() -> Vec<u8> {
+    let w = Writer.new()
+    w.floats(1, [CANVAS, CANVAS / 2.0, CANVAS / 2.0, CANVAS, CANVAS])
+
+    // parameter, range, default and the values with a form of their own
+    let params: Vec<(str, f32, f32, f32, Vec<f32>)> = [
+        ("ParamAngleX", -30.0, 30.0, 0.0, [-30.0, 0.0, 30.0])
+        ("ParamEyeLOpen", 0.0, 1.0, 1.0, [0.0, 1.0])
+        ("ParamEyeROpen", 0.0, 1.0, 1.0, [0.0, 1.0])
+        ("ParamMouthOpenY", 0.0, 1.0, 0.0, [0.0, 1.0])
+        ("ParamCheek", 0.0, 1.0, 0.0, [0.0, 1.0])
+        ("ParamAntenna", -1.0, 1.0, 0.0, [-1.0, 1.0])
+        ("ParamSmile", 0.0, 1.0, 0.0, [0.0, 1.0])
+    ]
+    let keypoints: u32 = 0
+    for i in 0..params.len() {
+        let (name, low, high, middle, keys) = params[i].clone()
+        w.names(50, [name.clone()])
+        w.floats(51, [high])
+        w.floats(52, [low])
+        w.floats(53, [middle])
+        w.floats(77, keys)
+        let blends = name == "ParamSmile"
+        w.spans(56, [(if blends { 0 } else { i.to_u32() }, if blends { 0 } else { 1 })])
+        w.spans(115, [(0, if blends { 1 } else { 0 })])
+        w.spans(if blends { 117 } else { 75 }, [(keypoints, keys.len().to_u32())])
+        keypoints += keys.len().to_u32()
+    }
+    // key set 0 follows nothing, and set n follows parameter n - 1
+    w.ints(72, [0, 1, 2, 3, 4, 5])
+    w.spans(73, [(0, 0), (0, 1), (1, 1), (2, 1), (3, 1), (4, 1), (5, 1)])
+
+    let coords: Vec<f32> = []
+
+    // the head's grid, and the antenna hanging on it
+    w.names(11, ["Head", "Antenna"])
+    w.ints(12, [1, 6])
+    w.ints(14, [1, 1])
+    w.ints(15, [ALL, ALL])
+    w.ints(16, [ALL, 0])
+    w.ints(17, [0, 1])
+    w.ints(18, [0, 0])
+    w.spans(20, [(0, 3)])
+    w.ints(22, [9])
+    w.ints(23, [2])
+    w.ints(24, [2])
+    w.ints(101, [1])
+    w.ints(105, [0])
+    for turn in [-1.0f32, 0.0, 1.0] {
+        w.floats(59, [1.0])
+        w.ints(60, [coords.len().to_u32()])
+        for v in head(turn) { coords.push(v) }
+    }
+    w.spans(26, [(0, 2)])
+    w.floats(28, [0.0])
+    w.ints(106, [0])
+    w.floats(61, [1.0, 1.0])
+    w.floats(62, [-30.0, 30.0])
+    w.floats(63, [0.5, 0.5])
+    w.floats(64, [0.08, 0.08])
+    w.floats(65, [1.0, 1.0])
+    w.ints(66, [0, 0])
+    w.ints(67, [0, 0])
+
+    // mesh, keys, deformer, depth, cells, and a rectangle and opacity for each form
+    let meshes: Vec<(str, u32, u32, f32, u32, Vec<([f32; 4], f32)>)> = [
+        ("Antenna", 0, 1, 100.0, 1, [([-14.0 / CANVAS, -84.0 / CANVAS, 28.0 / CANVAS, 90.0 / CANVAS], 1.0)])
+        ("Face", 0, 0, 200.0, CUTS, [([0.0, 0.0, 1.0, 1.0], 1.0)])
+        ("EyeL", 2, 0, 300.0, 1, [([0.25, 0.42, 0.14, 0.02], 1.0), ([0.25, 0.34, 0.14, 0.18], 1.0)])
+        ("EyeR", 3, 0, 300.0, 1, [([0.61, 0.42, 0.14, 0.02], 1.0), ([0.61, 0.34, 0.14, 0.18], 1.0)])
+        ("Mouth", 4, 0, 300.0, 1, [([0.38, 0.69, 0.24, 0.03], 1.0), ([0.40, 0.64, 0.20, 0.18], 1.0)])
+        ("Cheeks", 5, 0, 250.0, 1, [([-0.05, 0.48, 1.1, 0.26], 0.0), ([-0.05, 0.48, 1.1, 0.26], 0.8)])
+    ]
+    let (forms, uvs, indices): (u32, u32, u32) = (0, 0, 0)
+    for i in 0..meshes.len() {
+        let (name, keys, deformer, depth, cuts, shapes) = meshes[i].clone()
+        let (spot, _) = spots()[i]
+        w.names(33, [name.clone()])
+        w.ints(34, [keys])
+        w.spans(35, [(forms, shapes.len().to_u32())])
+        w.ints(38, [1])
+        w.ints(39, [ALL])
+        w.ints(40, [deformer])
+        w.ints(41, [0])
+        w.sections[42].push(0)
+        let points = (cuts + 1) * (cuts + 1)
+        w.ints(43, [points])
+        w.ints(44, [uvs])
+        w.floats(78, [v / TEXTURE.to_f32() for v in corners(spot, cuts)])
+        uvs += points * 2
+        let all = triangles(cuts)
+        w.spans(45, [(indices, all.len().to_u32())])
+        w.shorts(79, all)
+        indices += all.len().to_u32()
+        // the cheeks are cut off where the face ends
+        w.spans(47, [(0, if name == "Cheeks" { 1 } else { 0 })])
+        w.ints(107, [if name == "Cheeks" { 3 } else { 0 }])
+        for (r, opacity) in shapes {
+            w.floats(68, [opacity])
+            w.floats(69, [depth])
+            w.ints(70, [coords.len().to_u32()])
+            for v in corners(r, cuts) { coords.push(v) }
+        }
+        forms += shapes.len().to_u32()
+    }
+    w.ints(80, [1])
+
+    // a smile is added to whatever the mouth does: nothing at 0, wider at 1
+    w.ints(119, [0])
+    w.ints(120, [0])
+    w.spans(121, [(forms, 2)])
+    w.spans(123, [(0, 0)])
+    w.ints(128, [4])
+    w.spans(129, [(0, 1)])
+    for wider in [[0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [-0.08, -0.03, 0.08, -0.03, -0.05, 0.03, 0.05, 0.03]] {
+        w.floats(68, [0.0])
+        w.floats(69, [0.0])
+        w.ints(70, [coords.len().to_u32()])
+        for v in wider { coords.push(v) }
+    }
+    forms += 2
+    w.floats(71, coords)
+
+    // an object names its first color and has one for each form: white for all, then the cheeks' two
+    w.floats(108, [1.0, 1.0, 1.0, 1.0, 1.0])
+    w.floats(109, [1.0, 1.0, 1.0, 0.45, 0.45])
+    w.floats(110, [1.0, 1.0, 1.0, 0.45, 0.45])
+    for at in 111..114u64 { w.floats(at, [0.0, 0.0, 0.0, 0.0, 0.0]) }
+
+    // one draw group with every mesh
+    w.spans(81, [(0, meshes.len().to_u32())])
+    for i in 0..meshes.len() {
+        w.ints(86, [0])
+        w.ints(87, [i.to_u32()])
+        w.ints(88, [0])
+    }
+
+    let counts = Vec.filled(32, 0u32)
+    counts[1] = 2
+    counts[2] = 1
+    counts[3] = 1
+    counts[4] = meshes.len().to_u32()
+    counts[5] = params.len().to_u32()
+    counts[7] = 3
+    counts[8] = 2
+    counts[9] = forms
+    counts[10] = coords.len().to_u32()
+    counts[11] = 6
+    counts[12] = 7
+    counts[13] = 6
+    counts[14] = keypoints
+    counts[15] = uvs
+    counts[16] = indices
+    counts[17] = 1
+    counts[18] = 1
+    counts[19] = meshes.len().to_u32()
+    counts[23] = 5
+    counts[24] = 5
+    counts[25] = 1
+    counts[26] = 1
+    counts[28] = 1
+    w.ints(0, counts)
+    w.finish()
+}
+
+pub const BLUSH: str = """
+{"Type": "Live2D Expression", "FadeInTime": 0.4, "FadeOutTime": 0.4, "Parameters": [
+  {"Id": "ParamCheek", "Value": 1, "Blend": "Overwrite"},
+  {"Id": "ParamSmile", "Value": 1, "Blend": "Add"}
+]}
+"""
+
+/// The head goes slowly from side to side.
+pub const IDLE: str = """
+{"Version": 3, "Meta": {"Duration": 4, "Loop": true, "AreBeziersRestricted": true}, "Curves": [
+  {"Target": "Parameter", "Id": "ParamAngleX", "Segments": [0, -8, 1, 0.7, -8, 1.3, 8, 2, 8, 1, 2.7, 8, 3.3, -8, 4, -8]}
+]}
+"""
+
+/// "No", twice.
+pub const SHAKE: str = """
+{"Version": 3, "Meta": {"Duration": 1.6, "FadeInTime": 0.1, "FadeOutTime": 0.2}, "Curves": [
+  {"Target": "Parameter", "Id": "ParamAngleX", "Segments": [0, 0, 0, 0.2, -28, 0, 0.6, 28, 0, 1, -28, 0, 1.4, 28, 0, 1.6, 0]}
+]}
+"""
+
+/// The antenna stays behind when the head turns.
+pub const PHYSICS: str = """
+{"Version": 3, "Meta": {"Fps": 60, "EffectiveForces": {"Gravity": {"X": 0, "Y": -1}, "Wind": {"X": 0, "Y": 0}}}, "PhysicsSettings": [{
+  "Id": "Antenna",
+  "Input": [{"Source": {"Target": "Parameter", "Id": "ParamAngleX"}, "Weight": 100, "Type": "X", "Reflect": false}],
+  "Output": [{"Destination": {"Target": "Parameter", "Id": "ParamAntenna"}, "VertexIndex": 1, "Scale": 1.5, "Weight": 100, "Type": "Angle", "Reflect": false}],
+  "Vertices": [
+    {"Position": {"X": 0, "Y": 0}, "Mobility": 1, "Delay": 1, "Acceleration": 1, "Radius": 0},
+    {"Position": {"X": 0, "Y": 10}, "Mobility": 0.95, "Delay": 0.9, "Acceleration": 1.5, "Radius": 10}
+  ],
+  "Normalization": {"Position": {"Minimum": -10, "Default": 0, "Maximum": 10}, "Angle": {"Minimum": -10, "Default": 0, "Maximum": 10}}
+}]}
+"""
+
+const MODEL: str = """
+{"Version": 3, "FileReferences": {
+  "Moc": "sample.moc3", "Textures": ["sample.png"], "Physics": "sample.physics3.json",
+  "Expressions": [{"Name": "Blush", "File": "blush.exp3.json"}],
+  "Motions": {"Idle": [{"File": "idle.motion3.json"}], "Tap": [{"File": "shake.motion3.json"}]}
+}, "Groups": [
+  {"Target": "Parameter", "Name": "EyeBlink", "Ids": ["ParamEyeLOpen", "ParamEyeROpen"]},
+  {"Target": "Parameter", "Name": "LipSync", "Ids": ["ParamMouthOpenY"]}
+]}
+"""
+
+priv fn text(name: str, s: str) -> File { File { name: name.clone(), bytes: std.bytes.of_str(s).clone() } }
+
+/// Every file of the model folder. Open `sample.model3.json`.
+pub fn files() -> Vec<File> fails { image.Error } {
+    [
+        text("sample.model3.json", MODEL)
+        File { name: "sample.moc3", bytes: moc() }
+        File { name: "sample.png", bytes: image.png_encode(texture())? }
+        text("blush.exp3.json", BLUSH)
+        text("idle.motion3.json", IDLE)
+        text("shake.motion3.json", SHAKE)
+        text("sample.physics3.json", PHYSICS)
+    ]
+}
