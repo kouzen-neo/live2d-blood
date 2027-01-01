@@ -5,7 +5,9 @@ namespace sample
 
 pub struct File { name: str, bytes: Vec<u8> }
 
-const TEXTURE: u64 = 128
+/// Places in the texture are given on a sheet of this size, and painted this many times larger.
+const SHEET: f32 = 128.0
+const FINE: f32 = 4.0
 /// The canvas is one model unit wide, and the head this much of it, around the middle.
 const CANVAS: f32 = 512.0
 const SIZE: f32 = 320.0
@@ -14,7 +16,7 @@ const CUTS: u32 = 6
 
 const ALL: u32 = 0xffff_ffff
 
-/// Where each part is in the texture: left, top, width and height in pixels, and its color.
+/// Where each part is on the sheet: left, top, width and height, and its color.
 priv fn spots() -> Vec<([f32; 4], [f32; 3])> {
     [
         ([66.0, 66.0, 28.0, 60.0], [0.36, 0.42, 0.74])
@@ -28,20 +30,27 @@ priv fn spots() -> Vec<([f32; 4], [f32; 3])> {
 
 /// Smooth ellipses on a clear ground.
 pub fn texture() -> image.Image {
-    let pixels = Vec.filled(TEXTURE * TEXTURE * 4, 0u8)
-    for (r, color) in spots() {
+    let side = (SHEET * FINE).to_u64()
+    let pixels = Vec.filled(side * side * 4, 0u8)
+    let all = spots()
+    // the cheeks are one mesh with two round spots
+    let (both, red) = all[5]
+    all[5] = ([both[0], both[1], 8.0, both[3]], red)
+    all.push(([both[0] + 20.0, both[1], 8.0, both[3]], red))
+    for (small, color) in all {
+        let r: [f32; 4] = [small[0] * FINE, small[1] * FINE, small[2] * FINE, small[3] * FINE]
         let (cx, cy) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0)
         for y in r[1].to_u64()..(r[1] + r[3]).to_u64() {
             for x in r[0].to_u64()..(r[0] + r[2]).to_u64() {
                 let (dx, dy) = ((x.to_f32() + 0.5 - cx) / (r[2] / 2.0), (y.to_f32() + 0.5 - cy) / (r[3] / 2.0))
                 let edge = (1.0 - std.f32.sqrt(dx * dx + dy * dy)) * std.f32.min(r[2], r[3]) / 2.0
-                let at = (y * TEXTURE + x) * 4
+                let at = (y * side + x) * 4
                 for c in 0..3u64 { pixels[at + c] = (color[c] * 255.0 + 0.5).to_u8() }
                 pixels[at + 3] = (std.f32.clamp(edge, 0.0, 1.0) * 255.0 + 0.5).to_u8()
             }
         }
     }
-    image.Image { w: TEXTURE.to_u32(), h: TEXTURE.to_u32(), pixels: move pixels }
+    image.Image { w: side.to_u32(), h: side.to_u32(), pixels: move pixels }
 }
 
 /// The corners of a mesh of `cuts` by `cuts` cells over a rectangle, x and y alternating.
@@ -170,7 +179,7 @@ pub fn moc() -> Vec<u8> {
         let points = (cuts + 1) * (cuts + 1)
         w.ints(43, [points])
         w.ints(44, [uvs])
-        w.floats(78, [v / TEXTURE.to_f32() for v in corners(spot, cuts)])
+        w.floats(78, [v / SHEET for v in corners(spot, cuts)])
         uvs += points * 2
         let all = triangles(cuts)
         w.spans(45, [(indices, all.len().to_u32())])

@@ -2,6 +2,7 @@
 /// Covers drawing 2D meshes into images and reading them back; it opens no window.
 Package {
     name: "vulkan"
+    version: "0.1.0"
     src: "."
     caps: []
     ffi: Ffi {

@@ -1,6 +1,7 @@
 /// `preview`: draws one frame of a model to a PNG, without a window or GPU.
 Package {
     name: "preview"
+    version: "0.1.0"
     src: "."
     caps: [.Clock, .Env, .Fs, .Stdio]
     deps: [

@@ -3,6 +3,7 @@
 /// Ported from Ayagami and Katashiro (MIT or Apache-2.0), see NOTICE.
 Package {
     name: "live2d"
+    version: "0.1.0"
     src: "."
     caps: []
     test_deps: [Dep { name: "sample" }]

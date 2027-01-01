@@ -2,6 +2,10 @@
 
 Reads, moves and draws Live2D Cubism models in [Blood](https://github.com/anomalyco/blood). No Cubism SDK, no C and no Rust.
 
+![The sample model resting, blushing, shaking its head and talking](docs/sample.png)
+
+The picture shows the model from `sample`, drawn by `preview`.
+
 | Package | What it does |
 | --- | --- |
 | `live2d` | reads moc3 3.0 to 5.0, expressions, motions and physics, and turns parameter values into meshes |
@@ -33,8 +37,8 @@ Package {
     name: "app"
     caps: [.Fs, .Stdio]
     deps: [
-        Dep { name: "live2d", source: .Git { url: "https://github.com/kouzen-neo/live2d-blood.git", branch: "main", path: "live2d" } }
-        Dep { name: "live2d_load", source: .Git { url: "https://github.com/kouzen-neo/live2d-blood.git", branch: "main", path: "live2d_load" }, caps: [.Fs] }
+        Dep { name: "live2d", source: .Git { url: "https://github.com/kouzen-neo/live2d-blood.git", tag: "v0.1.0", path: "live2d" } }
+        Dep { name: "live2d_load", source: .Git { url: "https://github.com/kouzen-neo/live2d-blood.git", tag: "v0.1.0", path: "live2d_load" }, caps: [.Fs] }
     ]
 }
 ```

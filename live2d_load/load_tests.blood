@@ -9,7 +9,7 @@ test "a model folder opens with everything in it" {
     provide { std.sys.MemFs } {
         write("")?
         let m = open("/model/sample.model3.json")?
-        assert m.textures.len() == 1 && m.textures[0].w == 128
+        assert m.textures.len() == 1 && m.textures[0].w == 512
         assert m.actor.expression("Blush").is_some() && m.actor.motion("shake").is_some()
         assert m.actor.idle == m.actor.motion("idle")
         m.actor.update(0.1)

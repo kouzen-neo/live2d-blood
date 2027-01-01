@@ -1,6 +1,7 @@
 /// `live2d_load`: opens a model folder from its model3.json.
 Package {
     name: "live2d_load"
+    version: "0.1.0"
     src: "."
     caps: [.Fs]
     deps: [

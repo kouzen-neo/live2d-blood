@@ -2,6 +2,7 @@
 /// The bytes are made here, so no one else's model is needed.
 Package {
     name: "sample"
+    version: "0.1.0"
     src: "."
     caps: []
     deps: [Dep { name: "image", source: .Blood }]
